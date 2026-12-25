@@ -17,6 +17,7 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
     - Overrides `FindMyDeviceAccountNotificationPlugin`'s `ACErrorDeniedByPlugin (17)` veto on `AppleAccount` deletion in `accountsd` (`ACDAccountNotifier.canRemoveAccount:inStore:error:`).
     - Skips `BRAccountNotificationPlugin` in `accountsd` (iDroid PR #4767 resolved `bird`'s `currentPersona` mismatch, but `bird` still aborts in `fileproviderd`/`libfssync` on `cannotSetACL`).
   - **Sign-In latency & background storms**: Eliminates the 180-second APNs registration stall during Settings Sign-In (`IDSSignInController` `waitUntilRegistered = NO`, `signInTimeout <= 5s`) and guards against background `ShouldForce` renewal bursts in `accountsd` (`fmflocatord` is disabled upstream by iDroid PR #4768).
+  - **Repeated reprovision orders**: when GSA keeps answering "provision again", the first order gets a new identity, the next five are answered after 1, 2, 4, 8 and 16 s with the same identity, and the seventh with an error, so the request ends instead of looping. Orders more than 60 s apart are separate runs.
   - **MobileActivation**: Reports local activation state in `mobileactivationd` (`DeviceType`, `MobileActivationDaemon`).
 
 ## 2. On-Device Absinthe / NAC (`idroid-nacd`)

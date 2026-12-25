@@ -658,11 +658,6 @@ static void hook_nat_prov(id, SEL, void (^completion)(BOOL, NSError*)) {
   });
 }
 
-static void (*orig_nat_sync)(id, SEL, id, void (^)(BOOL, NSError*)) = nullptr;
-static void hook_nat_sync(id, SEL, id, void (^completion)(BOOL, NSError*)) {
-  reply_ok_bool_async(completion, YES);
-}
-
 static std::atomic<int64_t> g_last_reprov_ms{0};
 
 static bool trigger_anisette_reprovision(const char* reason) {
@@ -679,14 +674,58 @@ static bool trigger_anisette_reprovision(const char* reason) {
   return j != nil;
 }
 
-static void (*orig_nat_erase)(id, SEL, void (^)(BOOL, NSError*)) = nullptr;
-static void hook_nat_erase(id, SEL, void (^completion)(BOOL, NSError*)) {
+// GSA can answer a request with "provision again" (HTTP 433) or "sync" (434). AuthKit then erases or
+// syncs, and sends the same request once more, for as long as it is told that this went well. If GSA
+// does not take the new identity either, that never ends: hundreds of requests a minute, a new
+// identity every 15 s, and a sign-in sheet that only spins. So a run of such orders gets one new
+// identity, longer and longer waits, and in the end an error, which ends the request.
+constexpr int64_t kResetRunGapMs = 60000;  // without an order for this long, the next one starts a run
+constexpr uint32_t kResetRunMax = 6;       // orders carried out in a run, after 0, 1, 2, 4, 8, 16 s
+
+static pthread_mutex_t g_reset_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_last_reset_ms = 0;
+static uint32_t g_reset_run = 0;
+
+static void answer_anisette_reset(const char* reason, void (^completion)(BOOL, NSError*)) {
   if (!completion) return;
   void (^cb)(BOOL, NSError*) = [completion copy];
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    bool ok = trigger_anisette_reprovision("nat_erase");
-    cb(ok ? YES : NO, nil);
+  int64_t now = monotonic_ms();
+  pthread_mutex_lock(&g_reset_mu);
+  if (g_last_reset_ms == 0 || now - g_last_reset_ms > kResetRunGapMs) g_reset_run = 0;
+  g_last_reset_ms = now;
+  uint32_t run = ++g_reset_run;
+  bool give_up = run > kResetRunMax;
+  if (give_up) g_reset_run = 0;  // the next attempt is a new run
+  pthread_mutex_unlock(&g_reset_mu);
+
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  if (give_up) {
+    logf("%s: GSA refused the identity %u times in a row, giving up", reason, run);
+    dispatch_async(q, ^{
+      cb(NO, [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil]);
+    });
+    return;
+  }
+  if (run == 1) {
+    dispatch_async(q, ^{ cb(trigger_anisette_reprovision(reason) ? YES : NO, nil); });
+    return;
+  }
+  int64_t wait_s = 1LL << (run - 2);
+  logf("%s: order %u in a row, keeping the identity, retry in %lld s", reason, run,
+       static_cast<long long>(wait_s));
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait_s * static_cast<int64_t>(NSEC_PER_SEC)), q, ^{
+    cb(fetch_anisette_json(false) != nil ? YES : NO, nil);
   });
+}
+
+static void (*orig_nat_sync)(id, SEL, id, void (^)(BOOL, NSError*)) = nullptr;
+static void hook_nat_sync(id, SEL, id, void (^completion)(BOOL, NSError*)) {
+  answer_anisette_reset("nat_sync", completion);
+}
+
+static void (*orig_nat_erase)(id, SEL, void (^)(BOOL, NSError*)) = nullptr;
+static void hook_nat_erase(id, SEL, void (^completion)(BOOL, NSError*)) {
+  answer_anisette_reset("nat_erase", completion);
 }
 
 static void (*orig_nat_legacy)(id, SEL, id, void (^)(id, NSError*)) = nullptr;
@@ -732,12 +771,12 @@ static void hook_svc_prov_dev(id self, SEL _cmd, id, void (^completion)(BOOL, NS
 
 static void (*orig_svc_sync_ctx)(id, SEL, id, id, void (^)(BOOL, NSError*)) = nullptr;
 static void hook_svc_sync_ctx(id, SEL, id, id, void (^completion)(BOOL, NSError*)) {
-  reply_ok_bool_async(completion, YES);
+  answer_anisette_reset("svc_sync_ctx", completion);
 }
 
 static void (*orig_svc_sync_dev)(id, SEL, id, id, void (^)(BOOL, NSError*)) = nullptr;
 static void hook_svc_sync_dev(id, SEL, id, id, void (^completion)(BOOL, NSError*)) {
-  reply_ok_bool_async(completion, YES);
+  answer_anisette_reset("svc_sync_dev", completion);
 }
 
 static void (*orig_svc_erase_dev)(id, SEL, id, void (^)(BOOL, NSError*)) = nullptr;
@@ -864,7 +903,7 @@ static void hook_apc_legacy_comp(id, SEL, id, void (^completion)(id, NSError*)) 
 
 static void (*orig_apc_sync_comp)(id, SEL, id, void (^)(BOOL, NSError*)) = nullptr;
 static void hook_apc_sync_comp(id, SEL, id, void (^completion)(BOOL, NSError*)) {
-  reply_ok_bool_async(completion, YES);
+  answer_anisette_reset("apc_sync_comp", completion);
 }
 
 static void (*orig_apc_erase_comp)(id, SEL, void (^)(BOOL, NSError*)) = nullptr;
@@ -1115,7 +1154,17 @@ static void hook_br_did_change(id, SEL, id, int changeType, id, id) {
 }
 
 static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-static time_t g_last_aa_renew_ok = 0;
+// Under the mutex, for each account: when it was last renewed (monotonic ms), and how many further
+// requests have been answered from that since.
+static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
+constexpr int64_t kRenewFreshMs = 60000;
+constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
+
+static NSString* acct_ident(id account) {
+  if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
+  id v = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("identifier"));
+  return ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) ? [(NSString*)v copy] : nil;
+}
 
 static NSString* acct_parent_type_ident(id account) {
   if (!account || ![account respondsToSelector:sel_registerName("parentAccount")]) return nil;
@@ -1133,6 +1182,7 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
               [acctType isEqualToString:@"com.apple.account.DeviceLocator"] ||
               [acctType isEqualToString:@"com.apple.account.FindMyFriends"];
   if (isAA) {
+    NSString* acctIdent = acct_ident(account);
     id client = [self respondsToSelector:sel_registerName("client")]
         ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("client")) : nil;
     NSString* bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
@@ -1164,20 +1214,23 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
       return;
     }
     if (!is_interactive) {
-      time_t now = time(nullptr);
       pthread_mutex_lock(&g_aa_renew_mu);
-      bool recent = (g_last_aa_renew_ok != 0 && (now - g_last_aa_renew_ok) < 300);
+      NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
+      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < kRenewFreshMs;
+      long long answers = recent ? last[1].longLongValue + 1 : 0;
+      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
       pthread_mutex_unlock(&g_aa_renew_mu);
       if (recent) {
         static std::atomic<uint32_t> s_bg_drop{0};
         uint32_t n = s_bg_drop.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 5 || (n % 100) == 0) {
-          logf("ACD renewCredentials throttled bg #%u client=%s type=%s",
+          logf("ACD renewCredentials answered from the last renewal #%u client=%s type=%s",
                n, cstr, acctType.UTF8String ?: "?");
         }
         if (comp) {
           void (^cb)(NSNumber*, NSError*) = comp;
-          cb(@(1), nil);  // ACAccountCredentialRenewResultRejected (signals backoff)
+          // ACAccountCredentialRenewResultRenewed: this account's were, just now. Rejected (1) backs off.
+          cb(@(answers <= kRenewFreshAnswers ? 0 : 1), nil);
         }
         return;
       }
@@ -1194,7 +1247,10 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
       long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
       if (rv == 0L) {
         pthread_mutex_lock(&g_aa_renew_mu);
-        g_last_aa_renew_ok = time(nullptr);
+        if (acctIdent) {
+          if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
+          g_aa_renewed[acctIdent] = @[ @(monotonic_ms()), @0 ];
+        }
         pthread_mutex_unlock(&g_aa_renew_mu);
       }
       logf("ACD renewCredentials client=%s type=%s res=%ld err=%s:%ld",
