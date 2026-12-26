@@ -102,7 +102,7 @@ void log_open() {
   std::lock_guard<std::mutex> lk(g_log_mu);
   if (!g_log_fp) {
     g_log_fp = fopen(kLogPath, "a");
-    if (g_log_fp) chmod(kLogPath, 0644);
+    if (g_log_fp) chmod(kLogPath, 0600);
   }
 }
 
@@ -130,7 +130,7 @@ void logf(const char* fmt, ...) {
       fclose(g_log_fp);
       rename(kLogPath, kLogBackupPath);
       g_log_fp = fopen(kLogPath, "a");
-      if (g_log_fp) chmod(kLogPath, 0644);
+      if (g_log_fp) chmod(kLogPath, 0600);
     }
   }
   if (g_log_fp) {
@@ -2211,6 +2211,7 @@ void* handle_http_client(void* arg) {
     uint8_t tmp[4096];
     size_t hdr_end = std::string::npos;
     size_t content_len = 0;
+    std::string content_type;
 
     while (buf.size() < 262144) {
       ssize_t r = read(fd, tmp, sizeof(tmp));
@@ -2231,6 +2232,11 @@ void* handle_http_client(void* arg) {
             for (char& c : lower) if (c >= 'A' && c <= 'Z') c += ('a' - 'A');
             if (lower.rfind("content-length:", 0) == 0) {
               content_len = strtoull(line.c_str() + 15, nullptr, 10);
+            }
+            if (lower.rfind("content-type:", 0) == 0) {
+              content_type = lower.substr(13);
+              size_t ct_b = content_type.find_first_not_of(" \t");
+              content_type = (ct_b == std::string::npos) ? "" : content_type.substr(ct_b);
             }
             if (eol == std::string::npos) break;
             lp = eol + 2;
@@ -2264,9 +2270,24 @@ void* handle_http_client(void* arg) {
       req_body.assign(buf.begin() + hdr_end, buf.begin() + hdr_end + take);
     }
 
+    // Reject simple cross-site requests a browser can send without preflight
+    // (same guard as idroid-fairplayd): mutating endpoints require a
+    // non-simple Content-Type, and destructive actions are POST-only below.
+    if (method == "POST" || method == "DELETE") {
+      const bool is_json = content_type.rfind("application/json", 0) == 0;
+      const bool is_octet = content_type.rfind("application/octet-stream", 0) == 0;
+      if (!is_json && !is_octet) {
+        write_json(fd, 415, "Unsupported Media Type",
+                   @{@"error": @"use application/json or application/octet-stream"});
+        close(fd);
+        return nullptr;
+      }
+    }
+
     if (method == "GET" && path == "/health") {
       write_json(fd, 200, "OK", g_state->health());
-    } else if (method == "GET" && (path == "/" || path == "/v1/anisette" || path == "/anisette" || path == "/reprovision")) {
+    } else if ((method == "GET" && (path == "/" || path == "/v1/anisette" || path == "/anisette")) ||
+               (method == "POST" && path == "/reprovision")) {
       std::string err;
       bool force = (path == "/reprovision");
       NSDictionary* res = g_state->get_gsa_anisette(force, &err);
@@ -2288,7 +2309,7 @@ void* handle_http_client(void* arg) {
         write_json(fd, 503, "Service Unavailable",
                    @{@"error": [NSString stringWithUTF8String:err.c_str()]});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/store/erase") {
+    } else if (method == "POST" && path == "/store/erase") {
       g_state->erase_store_amd();
       write_json(fd, 200, "OK", @{@"erased": @YES});
     } else if (method == "POST" && path == "/store/start") {
@@ -2333,7 +2354,7 @@ void* handle_http_client(void* arg) {
       } else {
         write_json(fd, 405, "Method Not Allowed", @{@"error": @"method not allowed"});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/md/erase") {
+    } else if (method == "POST" && path == "/md/erase") {
       uint64_t dsid = strtoull(query_param(target, "dsid").c_str(), nullptr, 10);
       if (dsid == 0) {
         write_json(fd, 400, "Bad Request", @{@"error": @"missing dsid"});
@@ -2429,8 +2450,12 @@ void on_sig(int) { g_stop.store(true); }
 int main(int argc, char** argv) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, on_sig);
-    signal(SIGINT, on_sig);
+    struct sigaction sa{};
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // no SA_RESTART: accept() must wake so g_stop is seen
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
 
     uint16_t port = kDefaultPort;
     std::string state_dir = kDefaultStateDir;
@@ -2531,7 +2556,7 @@ int main(int argc, char** argv) {
     while (!g_stop.load()) {
       int cfd = accept(srv, nullptr, nullptr);
       if (cfd < 0) {
-        if (errno == EINTR) continue;
+        if (errno == EINTR) { if (g_stop.load()) break; continue; }
         usleep(50000);
         continue;
       }
