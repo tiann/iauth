@@ -225,6 +225,18 @@ def build_release_file(
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def contains_path(directory: Path, path: Path) -> bool:
+    directory = directory.resolve()
+    path = path.resolve()
+    if path == directory or directory in path.parents:
+        return True
+    # resolve() can preserve different spellings on case-insensitive filesystems.
+    return directory.exists() and any(
+        ancestor.exists() and directory.samefile(ancestor)
+        for ancestor in (path, *path.parents)
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build static Sileo APT repository")
     parser.add_argument(
@@ -237,7 +249,7 @@ def main() -> int:
         "--out-dir",
         type=Path,
         required=True,
-        help="Output directory for generated APT repository",
+        help="Dedicated output directory (replaced on each build)",
     )
     parser.add_argument(
         "--static-dir",
@@ -260,6 +272,10 @@ def main() -> int:
     args = parser.parse_args()
 
     out_dir: Path = args.out_dir
+    if contains_path(out_dir, args.debs_dir):
+        parser.error("--out-dir must not equal or contain --debs-dir")
+    if contains_path(out_dir, args.static_dir) or contains_path(args.static_dir, out_dir):
+        parser.error("--out-dir and --static-dir must not overlap")
     if out_dir.exists():
         shutil.rmtree(out_dir)
     debs_out = out_dir / "debs"
