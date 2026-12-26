@@ -20,6 +20,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/fat.h>
+#include <mach-o/loader.h>
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -82,6 +84,7 @@ bool g_is_auth_proc = false;
 bool g_is_store_proc = false;
 bool g_is_appstore = false;
 bool g_is_appstored = false;
+bool g_is_installd = false;
 bool g_is_preferences = false;
 bool g_is_akd = false;
 bool g_is_accountsd = false;
@@ -4245,6 +4248,323 @@ static void hook_app_inst_main(id self, SEL _cmd) {
   if (orig_app_inst_main) orig_app_inst_main(self, _cmd);
 }
 
+// --- installd FairPlay-decrypted binary verification support ---
+// After idroid-fairplayd decrypts an App Store IPA (setting cryptid=0 and verifying
+// pre-encryption CodeDirectory hashes), the main CodeDirectory page hashes still
+// reference the pre-decrypt ciphertext so libmis rejects the binary with 0xe8008019.
+// Only for exact Mach-O SHA-256 digests freshly registered by idroid-fairplayd
+// (/v1/fairplay/verified), extract the binary's own untouched LC_CODE_SIGNATURE
+// metadata (SigningID, TeamID, Entitlements, CdHash, leaf certificate) so installd
+// completes installation with the app's genuine Apple entitlements intact.
+
+static NSString* fp_resolve_macho_path_for_url(NSURL* url, NSString* __autoreleasing* outBundleId) {
+  if (outBundleId) *outBundleId = nil;
+  if (![url isKindOfClass:[NSURL class]] || !url.isFileURL || !url.path.length) return nil;
+  NSString* path = url.path;
+  BOOL isDir = NO;
+  if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir]) return nil;
+  if (!isDir) return path;
+  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:
+      [path stringByAppendingPathComponent:@"Info.plist"]];
+  if (![info isKindOfClass:[NSDictionary class]]) return nil;
+  if (outBundleId && [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]]) {
+    *outBundleId = info[@"CFBundleIdentifier"];
+  }
+  NSString* exec = [info[@"CFBundleExecutable"] isKindOfClass:[NSString class]]
+      ? info[@"CFBundleExecutable"] : nil;
+  if (!exec.length || [exec containsString:@"/"] || [exec isEqualToString:@".."]) return nil;
+  return [path stringByAppendingPathComponent:exec];
+}
+
+static bool fp_sha256_file_hex(NSString* path, char outHex[65]) {
+  if (!path.length) return false;
+  int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  uint8_t buf[65536];
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) { close(fd); return false; }
+    if (n == 0) break;
+    CC_SHA256_Update(&ctx, buf, static_cast<CC_LONG>(n));
+  }
+  close(fd);
+  uint8_t dig[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(dig, &ctx);
+  static const char kHex[] = "0123456789abcdef";
+  for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+    outHex[i * 2] = kHex[dig[i] >> 4];
+    outHex[i * 2 + 1] = kHex[dig[i] & 0x0f];
+  }
+  outHex[64] = '\0';
+  return true;
+}
+
+static bool fp_query_verified_binary(const char* sha256Hex) {
+  if (!sha256Hex || strlen(sha256Hex) != 64) return false;
+  char reqPath[128];
+  snprintf(reqPath, sizeof(reqPath), "/v1/fairplay/verified?sha256=%s", sha256Hex);
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (!local_http_port(kFairplayPort, "GET", reqPath, nullptr, nullptr, 0, &st, resp) ||
+      st != 200 || resp.empty()) {
+    return false;
+  }
+  NSData* d = [NSData dataWithBytes:resp.data() length:resp.size()];
+  id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  return [obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"verified"] boolValue];
+}
+
+static inline uint32_t fp_be32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+static NSString* fp_read_cstr_bounded(const uint8_t* base, size_t len, size_t off) {
+  if (off >= len) return nil;
+  size_t maxLen = len - off;
+  const void* nul = memchr(base + off, 0, maxLen);
+  if (!nul) return nil;
+  size_t slen = static_cast<const uint8_t*>(nul) - (base + off);
+  if (slen == 0) return nil;
+  return [[NSString alloc] initWithBytes:base + off length:slen encoding:NSUTF8StringEncoding];
+}
+
+static NSData* fp_extract_leaf_cert_der(const uint8_t* cms, size_t cmsLen) {
+  NSData* fallback = nil;
+  for (size_t k = 0; k + 4 < cmsLen; ++k) {
+    if (cms[k] != 0x30 || cms[k + 1] != 0x82) continue;
+    size_t bodyLen = (static_cast<size_t>(cms[k + 2]) << 8) | cms[k + 3];
+    size_t total = 4 + bodyLen;
+    if (total < 64 || k + total > cmsLen) continue;
+    NSData* cand = [NSData dataWithBytes:cms + k length:total];
+    SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)cand);
+    if (!cert) continue;
+    CFStringRef subj = SecCertificateCopySubjectSummary(cert);
+    NSString* s = subj ? (__bridge NSString*)subj : @"";
+    bool isAppStoreLeaf = [s isEqualToString:@"Apple iPhone OS Application Signing"];
+    bool isCA = [s containsString:@"Root CA"] || [s containsString:@"Certification Authority"];
+    if (!fallback) fallback = cand;
+    if (isAppStoreLeaf) {
+      if (subj) CFRelease(subj);
+      CFRelease(cert);
+      return cand;
+    }
+    if (!isCA && fallback == cand) {
+      // keep first non-CA cert as preferred fallback
+    } else if (!isCA && fallback) {
+      // prefer non-CA over earlier CA if any
+      fallback = cand;
+    }
+    if (subj) CFRelease(subj);
+    CFRelease(cert);
+    k += total - 1;
+  }
+  return fallback;
+}
+
+static NSDictionary* fp_extract_mis_info_from_macho(NSString* execPath, NSString* bundleIdFallback) {
+  NSData* bin = [NSData dataWithContentsOfFile:execPath options:NSDataReadingMappedIfSafe error:nil];
+  if (bin.length < sizeof(struct mach_header_64)) return nil;
+  const uint8_t* base = static_cast<const uint8_t*>(bin.bytes);
+  size_t totalLen = bin.length;
+
+  uint64_t sliceOff = 0;
+  uint64_t sliceSize = totalLen;
+  uint32_t magic = 0;
+  memcpy(&magic, base, sizeof(magic));
+  if (magic == FAT_CIGAM || magic == FAT_MAGIC) {
+    uint32_t nfat = fp_be32(base + 4);
+    if (8ULL + static_cast<uint64_t>(nfat) * sizeof(struct fat_arch) > totalLen) return nil;
+    bool picked = false;
+    for (uint32_t i = 0; i < nfat; ++i) {
+      const struct fat_arch* fa = reinterpret_cast<const struct fat_arch*>(base + 8 + i * sizeof(struct fat_arch));
+      uint32_t ct = OSSwapBigToHostInt32(fa->cputype);
+      uint32_t off = OSSwapBigToHostInt32(fa->offset);
+      uint32_t sz = OSSwapBigToHostInt32(fa->size);
+      if (static_cast<uint64_t>(off) + sz > totalLen) continue;
+      if (!picked || ct == CPU_TYPE_ARM64) {
+        sliceOff = off;
+        sliceSize = sz;
+        picked = true;
+        if (ct == CPU_TYPE_ARM64) break;
+      }
+    }
+    if (!picked) return nil;
+  } else if (magic == FAT_CIGAM_64 || magic == FAT_MAGIC_64) {
+    uint32_t nfat = fp_be32(base + 4);
+    if (8ULL + static_cast<uint64_t>(nfat) * sizeof(struct fat_arch_64) > totalLen) return nil;
+    bool picked = false;
+    for (uint32_t i = 0; i < nfat; ++i) {
+      const struct fat_arch_64* fa =
+          reinterpret_cast<const struct fat_arch_64*>(base + 8 + i * sizeof(struct fat_arch_64));
+      uint32_t ct = OSSwapBigToHostInt32(fa->cputype);
+      uint64_t off = OSSwapBigToHostInt64(fa->offset);
+      uint64_t sz = OSSwapBigToHostInt64(fa->size);
+      if (off > totalLen || sz > totalLen - off) continue;
+      if (!picked || ct == CPU_TYPE_ARM64) {
+        sliceOff = off;
+        sliceSize = sz;
+        picked = true;
+        if (ct == CPU_TYPE_ARM64) break;
+      }
+    }
+    if (!picked) return nil;
+  }
+
+  if (sliceOff > totalLen || sliceSize < sizeof(struct mach_header_64) || sliceSize > totalLen - sliceOff) {
+    return nil;
+  }
+  const uint8_t* sp = base + sliceOff;
+  const struct mach_header_64* mh = reinterpret_cast<const struct mach_header_64*>(sp);
+  if (mh->magic != MH_MAGIC_64) return nil;
+  if (sizeof(struct mach_header_64) + mh->sizeofcmds > sliceSize) return nil;
+
+  uint32_t sigOff = 0, sigSize = 0;
+  size_t lcPos = sizeof(struct mach_header_64);
+  for (uint32_t i = 0; i < mh->ncmds; ++i) {
+    if (lcPos + sizeof(struct load_command) > sizeof(struct mach_header_64) + mh->sizeofcmds) break;
+    const struct load_command* lc = reinterpret_cast<const struct load_command*>(sp + lcPos);
+    if (lc->cmdsize < sizeof(struct load_command) ||
+        lcPos + lc->cmdsize > sizeof(struct mach_header_64) + mh->sizeofcmds) {
+      break;
+    }
+    if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+      const struct linkedit_data_command* ld = reinterpret_cast<const struct linkedit_data_command*>(lc);
+      sigOff = ld->dataoff;
+      sigSize = ld->datasize;
+      break;
+    }
+    lcPos += lc->cmdsize;
+  }
+  if (!sigOff || sigSize < 12 || static_cast<uint64_t>(sigOff) + sigSize > sliceSize) return nil;
+
+  const uint8_t* sb = sp + sigOff;
+  if (fp_be32(sb) != 0xfade0cc0u) return nil;  // CSMAGIC_EMBEDDED_SIGNATURE
+  uint32_t sbLen = fp_be32(sb + 4);
+  uint32_t count = fp_be32(sb + 8);
+  if (sbLen < 12 || sbLen > sigSize || count > (sbLen - 12) / 8) return nil;
+
+  NSString* signingId = nil;
+  NSString* teamId = nil;
+  uint32_t sigVersion = 0;
+  NSData* cdHash = nil;
+  uint8_t bestHashType = 0;
+  NSDictionary* entitlements = nil;
+  NSData* leafCert = nil;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t btype = fp_be32(sb + 12 + i * 8);
+    uint32_t boff = fp_be32(sb + 16 + i * 8);
+    if (boff + 8 > sbLen) continue;
+    uint32_t bmagic = fp_be32(sb + boff);
+    uint32_t blen = fp_be32(sb + boff + 4);
+    if (blen < 8 || boff + blen > sbLen) continue;
+    const uint8_t* blob = sb + boff;
+
+    if (bmagic == 0xfade0c02u && blen >= 44) {  // CSMAGIC_CODEDIRECTORY
+      uint32_t ver = fp_be32(blob + 8);
+      uint32_t identOff = fp_be32(blob + 20);
+      uint8_t hashType = blob[37];
+      // Prefer SHA-256 CodeDirectory over SHA-1 if both exist.
+      bool prefer = (!cdHash) || (hashType >= 2 && bestHashType < 2);
+      if (prefer) {
+        bestHashType = hashType;
+        sigVersion = ver;
+        NSString* ident = fp_read_cstr_bounded(blob, blen, identOff);
+        if (ident.length) signingId = ident;
+        if (ver >= 0x20200 && blen >= 52) {
+          uint32_t teamOff = fp_be32(blob + 48);
+          if (teamOff > 0) {
+            NSString* t = fp_read_cstr_bounded(blob, blen, teamOff);
+            if (t.length) teamId = t;
+          }
+        }
+        if (hashType == 1) {
+          uint8_t d1[CC_SHA1_DIGEST_LENGTH];
+          CC_SHA1(blob, static_cast<CC_LONG>(blen), d1);
+          cdHash = [NSData dataWithBytes:d1 length:sizeof(d1)];
+        } else {
+          uint8_t d2[CC_SHA256_DIGEST_LENGTH];
+          CC_SHA256(blob, static_cast<CC_LONG>(blen), d2);
+          cdHash = [NSData dataWithBytes:d2 length:20];
+        }
+      }
+    } else if (bmagic == 0xfade7171u && blen > 8) {  // CSMAGIC_EMBEDDED_ENTITLEMENTS
+      NSData* xml = [NSData dataWithBytes:blob + 8 length:blen - 8];
+      id pl = [NSPropertyListSerialization propertyListWithData:xml options:0 format:NULL error:nil];
+      if ([pl isKindOfClass:[NSDictionary class]]) entitlements = (NSDictionary*)pl;
+    } else if ((btype == 0x10000u || bmagic == 0xfade0b01u) && blen > 8 && !leafCert) {
+      leafCert = fp_extract_leaf_cert_der(blob + 8, blen - 8);
+    }
+  }
+
+  if (!signingId.length) signingId = bundleIdFallback;
+  if (!teamId.length && entitlements) {
+    id ti = entitlements[@"com.apple.developer.team-identifier"];
+    if ([ti isKindOfClass:[NSString class]] && [(NSString*)ti length] > 0) {
+      teamId = (NSString*)ti;
+    } else if ([entitlements[@"application-identifier"] isKindOfClass:[NSString class]]) {
+      NSString* ai = entitlements[@"application-identifier"];
+      NSRange dot = [ai rangeOfString:@"."];
+      if (dot.location != NSNotFound && dot.location > 0) teamId = [ai substringToIndex:dot.location];
+    }
+  }
+  if (!signingId.length || !leafCert.length || !cdHash.length) return nil;
+
+  NSMutableDictionary* info = [NSMutableDictionary dictionary];
+  info[@"SignerType"] = @(4);  // MISSignerTypeAppStore -> MICodeSignerTypeAppStore
+  info[@"ValidatedByProfile"] = @NO;
+  info[@"ValidatedByUniversalProfile"] = @NO;
+  info[@"ValidatedByLocalProfile"] = @NO;
+  info[@"IsNativeForPlatform"] = @YES;
+  info[@"SigningID"] = signingId;
+  info[@"SignerCertificate"] = leafCert;
+  info[@"CdHash"] = cdHash;
+  if (sigVersion > 0) info[@"SignatureVersion"] = @(sigVersion);
+  if (teamId.length > 0) info[@"TeamID"] = teamId;
+  if (entitlements.count > 0) info[@"Entitlements"] = entitlements;
+  return info;
+}
+
+static id (*orig_mi_validate_sig)(id, SEL, NSURL*, NSDictionary*, NSError* __autoreleasing*) = nullptr;
+static id hook_mi_validate_sig(id self, SEL _cmd, NSURL* url, NSDictionary* options,
+                               NSError* __autoreleasing* errorOut) {
+  NSError* origErr = nil;
+  id res = orig_mi_validate_sig ? orig_mi_validate_sig(self, _cmd, url, options, &origErr) : nil;
+  if (res != nil) {
+    if (errorOut) *errorOut = origErr;
+    return res;
+  }
+  if (g_is_installd && url != nil) {
+    @autoreleasepool {
+      NSString* bundleId = nil;
+      NSString* execPath = fp_resolve_macho_path_for_url(url, &bundleId);
+      char shaHex[65] = "";
+      if (execPath.length && fp_sha256_file_hex(execPath, shaHex) && fp_query_verified_binary(shaHex)) {
+        NSDictionary* synth = fp_extract_mis_info_from_macho(execPath, bundleId);
+        if (synth) {
+          logf("installd FairPlay verified fallback name=%s id=%s team=%s ent=%lu cert=%lu",
+               url.lastPathComponent.UTF8String ?: "?",
+               [synth[@"SigningID"] UTF8String] ?: "?",
+               [synth[@"TeamID"] isKindOfClass:[NSString class]] ? [synth[@"TeamID"] UTF8String] : "none",
+               static_cast<unsigned long>([synth[@"Entitlements"] isKindOfClass:[NSDictionary class]]
+                                              ? [(NSDictionary*)synth[@"Entitlements"] count] : 0),
+               static_cast<unsigned long>([synth[@"SignerCertificate"] length]));
+          if (errorOut) *errorOut = nil;
+          return synth;
+        }
+        logf("installd FairPlay verified binary failed LC_CODE_SIGNATURE parse name=%s",
+             url.lastPathComponent.UTF8String ?: "?");
+      }
+    }
+  }
+  if (errorOut) *errorOut = origErr;
+  return nil;
+}
+
 static NSString* cookie_names_only(NSString* hdr) {
   if (![hdr isKindOfClass:[NSString class]] || hdr.length == 0) return @"none";
   NSMutableArray<NSString*>* names = [NSMutableArray array];
@@ -5648,10 +5968,15 @@ void install_all_hooks() {
     added += hook_method("AMSKeybag", "importKeybagData:outError:", false, (IMP)hook_kb_import, nullptr);
   }
 
+  if (g_is_installd) {
+    added += hook_method("MICodeSigningVerifier", "_validateSignatureAndCopyInfoForURL:withOptions:error:",
+                         true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);
+  }
+
   pthread_mutex_unlock(&g_hook_mu);
   if (added > 0) {
-    logf("installed %d ObjC hooks (auth=%d store=%d cdpd=%d akd=%d)",
-         added, g_is_auth_proc, g_is_store_proc, g_is_cdpd, g_is_akd);
+    logf("installed %d ObjC hooks (auth=%d store=%d cdpd=%d akd=%d installd=%d)",
+         added, g_is_auth_proc, g_is_store_proc, g_is_cdpd, g_is_akd, g_is_installd);
   }
 }
 
@@ -5725,6 +6050,7 @@ static void auth_compat_init(void) {
   g_is_store_proc = name_in(g_proc, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));
   g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
   g_is_appstored = (strcmp(g_proc, "appstored") == 0);
+  g_is_installd = (strcmp(g_proc, "installd") == 0);
   g_is_preferences = (strcmp(g_proc, "Preferences") == 0);
   g_is_akd = (strcmp(g_proc, "akd") == 0);
   g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
@@ -5738,7 +6064,7 @@ static void auth_compat_init(void) {
   g_wants_icloud_align = g_wants_aa_hooks;
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
-  if (!g_is_auth_proc && !g_is_store_proc) return;
+  if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;
 
   if (g_is_store_proc) load_storefront();
 

@@ -81,6 +81,7 @@ constexpr size_t kMaxSingleSinfBytes = 1u << 20;
 constexpr size_t kMaxTotalSinfBytes = 4u << 20;
 constexpr size_t kMaxRunningJobs = 4;
 constexpr int kJobTtlSeconds = 30 * 60;
+constexpr int kVerifiedTtlSeconds = 15 * 60;
 
 std::string g_state_dir = kDefaultStateDir;
 uint16_t g_port = kDefaultPort;
@@ -329,6 +330,84 @@ struct Job {
 
 std::map<std::string, Job> g_jobs;
 std::mutex g_jobs_mu;
+std::map<std::string, int64_t> g_verified_binaries;  // sha256_hex -> expire_ms
+std::mutex g_verified_mu;
+
+void prune_verified_binaries_locked(int64_t now) {
+  for (auto it = g_verified_binaries.begin(); it != g_verified_binaries.end();) {
+    if (it->second <= now) it = g_verified_binaries.erase(it);
+    else ++it;
+  }
+}
+
+void clear_verified_binaries() {
+  std::lock_guard<std::mutex> lk(g_verified_mu);
+  g_verified_binaries.clear();
+}
+
+bool is_verified_binary_sha256(const std::string& sha256) {
+  if (sha256.size() != 64) return false;
+  for (char c : sha256) {
+    bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!hex) return false;
+  }
+  int64_t now = now_ms();
+  std::lock_guard<std::mutex> lk(g_verified_mu);
+  prune_verified_binaries_locked(now);
+  auto it = g_verified_binaries.find(sha256);
+  return it != g_verified_binaries.end() && it->second > now;
+}
+
+bool is_macho_magic4(const uint8_t b[4]) {
+  uint32_t le = ipa::le32(b);
+  uint32_t be = ipa::be32(b);
+  return le == 0xfeedfaceu || le == 0xfeedfacfu ||
+         be == 0xcafebabeu || be == 0xcafebabfu ||
+         be == 0xbebafecau || be == 0xbfbafecau;
+}
+
+// Record SHA-256 digests of every Mach-O executable inside a decrypted IPA so
+// installd's MICodeSigningVerifier hook can accept only binaries just decrypted
+// by idroid-fairplayd (without weakening verification for unrelated apps).
+size_t register_verified_machos_from_ipa(const std::string& ipa_path) {
+  std::vector<std::string> hashes;
+  try {
+    ipa::zip::Archive archive = ipa::zip::Archive::open_file(ipa_path);
+    std::vector<uint8_t> buf(64 * 1024);
+    for (size_t i = 0; i < archive.size(); ++i) {
+      const ipa::zip::Entry& e = archive.entry(i);
+      if (e.is_dir() || e.size < 4) continue;
+      if (!e.name.starts_with("Payload/")) continue;
+      auto reader = archive.open(i);
+      uint8_t head[4];
+      size_t got = 0;
+      while (got < 4) {
+        size_t n = reader->read(head + got, 4 - got);
+        if (n == 0) break;
+        got += n;
+      }
+      if (got < 4 || !is_macho_magic4(head)) continue;
+      ipa::crypto::Sha256 sha;
+      sha.update(head, 4);
+      for (;;) {
+        size_t n = reader->read(buf.data(), buf.size());
+        if (n == 0) break;
+        sha.update(buf.data(), n);
+      }
+      auto digest = sha.finish();
+      hashes.push_back(hex_lower(digest.data(), digest.size()));
+    }
+  } catch (...) {
+    return 0;
+  }
+  if (hashes.empty()) return 0;
+  int64_t now = now_ms();
+  int64_t exp = now + int64_t(kVerifiedTtlSeconds) * 1000;
+  std::lock_guard<std::mutex> lk(g_verified_mu);
+  prune_verified_binaries_locked(now);
+  for (const auto& h : hashes) g_verified_binaries[h] = exp;
+  return hashes.size();
+}
 
 std::string job_url(const std::string& id) {
   return "http://127.0.0.1:" + std::to_string(g_port) + "/v1/fairplay/asset/" + id;
@@ -390,6 +469,10 @@ void cleanup_jobs(bool remove_all) {
     }
   }
   for (const auto& p : files) unlink(p.c_str());
+  {
+    std::lock_guard<std::mutex> lk(g_verified_mu);
+    prune_verified_binaries_locked(now);
+  }
 }
 
 std::string hash_file_sha256(const std::string& path) {
@@ -914,6 +997,10 @@ void job_worker(std::string id, std::string url_text,
       unlink(output.c_str());
       return;
     }
+    size_t verified_hashes = 0;
+    if (!job.passthrough) {
+      verified_hashes = register_verified_machos_from_ipa(output);
+    }
     job.path = output;
     job.size = static_cast<uint64_t>(output_st.st_size);
     job.state = "ready";
@@ -924,13 +1011,13 @@ void job_worker(std::string id, std::string url_text,
       unlink(output.c_str());
       return;
     }
-    logf("READY  id=%s item=%llu bundle=%s bytes=%llu images=%llu pages=%llu plaintext_verified=%d passthrough=%d ms=%lld",
+    logf("READY  id=%s item=%llu bundle=%s bytes=%llu images=%llu pages=%llu plaintext_verified=%d passthrough=%d verified_hashes=%zu ms=%lld",
          id.c_str(), static_cast<unsigned long long>(item_id), bundle_id.c_str(),
          static_cast<unsigned long long>(job.size),
          static_cast<unsigned long long>(job.encrypted_images),
          static_cast<unsigned long long>(job.decrypted_pages),
          job.plaintext_verified ? 1 : 0, job.passthrough ? 1 : 0,
-         static_cast<long long>(now_ms() - started));
+         verified_hashes, static_cast<long long>(now_ms() - started));
   }
 }
 
@@ -1142,6 +1229,7 @@ void handle_erase(int fd) {
     std::lock_guard<std::mutex> lk(g_jobs_mu);
     g_jobs.clear();
   }
+  clear_verified_binaries();
   // Remove all work files; these are plaintext IPAs once decrypted.
   clear_work_files();
   logf("ERASE removed=%zu", removed);
@@ -1358,6 +1446,10 @@ void* handle_http_client(void* arg) {
 
     if (rq.method == "GET" && (rq.path == "/health" || rq.path == "/v1/fairplay/status")) {
       handle_status(fd);
+    } else if (rq.method == "GET" && rq.path == "/v1/fairplay/verified") {
+      std::string sha = lower_ascii(query_param(rq.query, "sha256"));
+      bool verified = is_verified_binary_sha256(sha);
+      reply_json(fd, 200, "OK", @{@"ok": @YES, @"verified": @(verified)});
     } else if (rq.method == "POST" && rq.path == "/v1/fairplay/import") {
       handle_import(fd, rq);
     } else if (rq.method == "POST" && rq.path == "/v1/fairplay/erase") {
