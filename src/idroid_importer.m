@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Apple Auth authorization importer: a small standalone UIKit app in
+// iAuth authorization importer: a small standalone UIKit app in
 // /var/jb/Applications.  It only presents a file picker and calls the
 // idroid-fairplayd loopback API (127.0.0.1:6968); the root daemon owns the
 // private key files and the actual decryption.  No entitlements or root are
@@ -52,7 +52,7 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
 - (instancetype)init {
   self = [super initWithNibName:nil bundle:nil];
   if (self) {
-    self.title = @"FairPlay 授权";
+    self.title = @"iAuth";
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationDidBecomeActive:)
                                                  name:UIApplicationDidBecomeActiveNotification

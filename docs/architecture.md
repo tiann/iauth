@@ -46,7 +46,7 @@ flowchart LR
 | `/var/jb/usr/lib/TweakInject/AuthCompat.dylib` | `src/auth_compat.mm` | `arm64e` | Process-scoped ObjC hooks for AuthKit, AppleAccount, Keychain/CDP, MobileActivation, Storefront, AMS, Mescal, KBSYNC, purchase, and download compatibility. |
 | `/var/jb/usr/lib/TweakInject/AuthCompat.plist` | `pkg/var/jb/usr/lib/TweakInject/...` | — | Bundle/executable allowlist controlling which processes load `AuthCompat.dylib`. |
 | `/var/jb/usr/libexec/idroid-auth-selftest` | `src/selftest.m` | `arm64e` | On-device smoke test checking `127.0.0.1:6969` endpoints and `AKAnisetteProvisioningController`. |
-| `/var/jb/Applications/AppleAuthImporter.app` | `src/idroid_importer.m` | `arm64e` | Standalone UIKit **Apple Auth 授权** app. Picks a `.fpauth` or 16-byte credential from Files, calls `idroid-fairplayd` over loopback, shows status and clears it. Sandboxed, no root, no entitlements. |
+| `/var/jb/Applications/AppleAuthImporter.app` | `src/idroid_importer.m` | `arm64e` | Standalone UIKit **iAuth** app. Picks a `.fpauth` or 16-byte credential from Files, calls `idroid-fairplayd` over loopback, shows status and clears it. Sandboxed, no root, no entitlements. |
 
 ## Directory Layout
 
@@ -69,7 +69,7 @@ iauth/
 │   ├── idroid_anisetted.mm       # Local Anisette / AMD / MD / KBSYNC / SAP-200 daemon (arm64e)
 │   ├── idroid_nacd.mm            # Standalone on-device Absinthe/NAC daemon (arm64 + Unicorn ARM64 + AppleAccount 26A434)
 │   ├── idroid_fairplayd.mm       # Offline FairPlay IPA decrypt daemon (arm64, user-imported authorization)
-│   ├── idroid_importer.m         # UIKit Apple Auth 授权 import app (arm64e)
+│   ├── idroid_importer.m         # UIKit iAuth import app (arm64e)
 │   ├── tweak_inject.mm           # Rootless loader + DYLD_INTERPOSE (Keychain & FairPlay guard)
 │   ├── auth_compat.mm            # AuthKit / AA / CDP / MAD / AMS / Store ObjC compatibility tweak
 │   └── selftest.m                # On-device smoke-test binary

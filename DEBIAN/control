@@ -12,5 +12,5 @@ Description: Standalone Apple Account, iCloud & App Store compatibility for iDro
  Absinthe/NAC daemon (idroid-nacd using Unicorn ARM64 + on-demand macOS 27
  AppleAccount extraction, zero Apple binaries bundled), offline FairPlay IPA
  decryption (idroid-fairplayd, opt-in with a user-imported .fpauth or iPhone
- credential), Apple Auth authorization importer app, and AuthKit/iCloud/
+ credential), iAuth authorization importer app, and AuthKit/iCloud/
  Keychain/CDP/AMS compatibility hooks for iDroid.

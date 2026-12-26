@@ -21,7 +21,7 @@
 | `src/idroid_anisetted.mm` (~1.5k LOC) | Local HTTP daemon (`:6969`) for GSA Anisette, Store AMD, per-DSID MD, KBSYNC, SAP-200 (`apple-auth` + MbedTLS). |
 | `src/idroid_nacd.mm` (~1.5k LOC) | Standalone on-device Absinthe/NAC daemon (`:19836`, pure `arm64`, Unicorn W^X + `iOSStore`). |
 | `src/idroid_fairplayd.mm` | Offline FairPlay IPA decrypt daemon (`:6968`, pure `arm64`): user-imported `.fpauth`/iPhone credential, iOSStore `fairplay` engine, local asset serving for `appstored`. |
-| `src/idroid_importer.m` | Standalone UIKit **Apple Auth 授权** app (`/var/jb/Applications/AppleAuthImporter.app`): file picker → `idroid-fairplayd` import, status, erase. |
+| `src/idroid_importer.m` | Standalone UIKit **iAuth** app (`/var/jb/Applications/AppleAuthImporter.app`): file picker → `idroid-fairplayd` import, status, erase. |
 | `src/tweak_inject.mm` (~290 LOC) | Rootless tweak loader (`AuthCompat.plist` filter) + `DYLD_INTERPOSE` (Keychain `akpu->cku`, FairPlay Mach/XPC short-circuit). |
 | `src/selftest.m` (~70 LOC) | On-device smoke test for `:6969` endpoints, `:6968` status, & `AKAnisetteProvisioningController`. |
 | `pkg/var/jb/...` | LaunchDaemon plists (`anisetted`, `nacd`, `fairplayd`), `AuthCompat.plist` allowlist, and the `AppleAuthImporter.app` bundle (`Info.plist`, icons, PkgInfo). |
