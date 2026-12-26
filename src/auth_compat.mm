@@ -131,16 +131,16 @@ void logf(const char* fmt, ...) {
                    tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
                    static_cast<int>(tv.tv_usec / 1000), g_proc, getpid(), msg);
   if (n <= 0) return;
-  int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+  int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
   if (fd >= 0) {
     struct stat st{};
     if (fstat(fd, &st) == 0 && st.st_size >= kLogMaxBytes) {
       close(fd);
       rename(kLogPath, kLogBackupPath);
-      fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+      fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
     }
     if (fd >= 0) {
-      fchmod(fd, 0666);
+      fchmod(fd, 0600);
       (void)write(fd, line, static_cast<size_t>(n));
       close(fd);
     }
@@ -156,8 +156,26 @@ bool hook_method(const char* cls_name, const char* sel_name, bool is_class_metho
   if (!m) return false;
   IMP cur = method_getImplementation(m);
   if (cur == replacement) return false;
-  IMP prev = method_setImplementation(m, replacement);
-  if (orig_out) *orig_out = prev;
+  // Publish orig before swapping the IMP so a concurrent caller never enters
+  // the hook with orig == nullptr.
+  if (orig_out) *orig_out = cur;
+  // class_get*Method may return an inherited method; rewriting it would hook
+  // the superclass (and every subclass). Copy it down to cls first.
+  Class target = is_class_method ? object_getClass((id)cls) : cls;
+  unsigned int count = 0;
+  Method* own = class_copyMethodList(target, &count);
+  bool is_own = false;
+  for (unsigned int i = 0; i < count; ++i) {
+    if (method_getName(own[i]) == sel) { is_own = true; break; }
+  }
+  if (own) free(own);
+  if (!is_own) {
+    if (!class_addMethod(target, sel, replacement, method_getTypeEncoding(m))) {
+      return false;
+    }
+    return true;
+  }
+  method_setImplementation(m, replacement);
   return true;
 }
 
@@ -274,7 +292,8 @@ NSDictionary* fetch_anisette_json(bool force_reprovision = false) {
   int st = 0;
   std::vector<uint8_t> body;
   const char* path = force_reprovision ? "/reprovision" : "/v1/anisette";
-  if (!local_http("GET", path, nullptr, nullptr, 0, &st, body) || st != 200 || body.empty()) {
+  const char* method = force_reprovision ? "POST" : "GET";
+  if (!local_http(method, path, force_reprovision ? "application/json" : nullptr, nullptr, 0, &st, body) || st != 200 || body.empty()) {
     logf("anisette HTTP %s failed status=%d bytes=%zu", path, st, body.size());
     return nil;
   }
@@ -5493,7 +5512,7 @@ static id trigger_store_erase_or_sync(long type, id account) {
   }
   int st = 0;
   std::vector<uint8_t> body;
-  local_http("POST", path, nullptr, nullptr, 0, &st, body);
+  local_http("POST", path, "application/json", nullptr, 0, &st, body);
   logf("AMSAnisette local erase type=%ld dsid=%llu http=%d",
        type, static_cast<unsigned long long>(dsid), st);
   Class actCls = objc_getClass("AMSURLAction");

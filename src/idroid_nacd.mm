@@ -96,7 +96,7 @@ void log_open() {
   pthread_mutex_lock(&g_log_mu);
   if (!g_log_fp) {
     g_log_fp = fopen(kLogPath, "a");
-    if (g_log_fp) chmod(kLogPath, 0644);
+    if (g_log_fp) chmod(kLogPath, 0600);
   }
   pthread_mutex_unlock(&g_log_mu);
 }
@@ -124,7 +124,7 @@ void logf(const char* fmt, ...) {
       fclose(g_log_fp);
       rename(kLogPath, kLogBackupPath);
       g_log_fp = fopen(kLogPath, "a");
-      if (g_log_fp) chmod(kLogPath, 0644);
+      if (g_log_fp) chmod(kLogPath, 0600);
     }
     if (g_log_fp) {
       fputs(line, g_log_fp);
@@ -1392,6 +1392,7 @@ void* handle_client(void* arg) {
     uint8_t tmp[4096];
     size_t hdr_end = std::string::npos;
     size_t content_len = 0;
+    std::string content_type;
 
     while (buf.size() < 1024 * 1024) {
       ssize_t r = read(fd, tmp, sizeof(tmp));
@@ -1414,6 +1415,11 @@ void* handle_client(void* arg) {
             }
             if (lower.rfind("content-length:", 0) == 0) {
               content_len = strtoull(line.c_str() + 15, nullptr, 10);
+            }
+            if (lower.rfind("content-type:", 0) == 0) {
+              content_type = lower.substr(13);
+              size_t ct_b = content_type.find_first_not_of(" \t");
+              content_type = (ct_b == std::string::npos) ? "" : content_type.substr(ct_b);
             }
             if (eol == std::string::npos) break;
             lp = eol + 2;
@@ -1441,6 +1447,17 @@ void* handle_client(void* arg) {
     std::string method = first_line.substr(0, sp1);
     std::string target = first_line.substr(sp1 + 1, sp2 - sp1 - 1);
     std::string path = target.substr(0, target.find('?'));
+
+    // Signing is a mutating oracle: require a non-simple Content-Type so a
+    // cross-site browser form cannot invoke it without preflight.
+    if (method == "POST" &&
+        content_type.rfind("application/octet-stream", 0) != 0 &&
+        content_type.rfind("application/json", 0) != 0) {
+      write_json(fd, 415, "Unsupported Media Type",
+                 @{@"error": @"use application/octet-stream"});
+      close(fd);
+      return nullptr;
+    }
 
     if (method == "GET" && (path == "/health" || path == "/absinthe-healthz")) {
       write_json(fd, 200, "OK", g_daemon->health());
@@ -1472,8 +1489,12 @@ void on_sig(int) { g_stop.store(true); }
 int main(int argc, char** argv) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, on_sig);
-    signal(SIGINT, on_sig);
+    struct sigaction sa{};
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // no SA_RESTART: accept() must wake so g_stop is seen
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
 
     uint16_t port = kDefaultPort;
     std::string state_dir = kDefaultStateDir;
@@ -1560,7 +1581,7 @@ int main(int argc, char** argv) {
     while (!g_stop.load()) {
       int cfd = accept(srv, nullptr, nullptr);
       if (cfd < 0) {
-        if (errno == EINTR) continue;
+        if (errno == EINTR) { if (g_stop.load()) break; continue; }
         usleep(50000);
         continue;
       }

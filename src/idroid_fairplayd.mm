@@ -126,7 +126,7 @@ void log_open() {
     rename(kLogPath, kLogBackupPath);
   }
   g_log_fp = fopen(kLogPath, "a");
-  if (g_log_fp) chmod(kLogPath, 0644);
+  if (g_log_fp) chmod(kLogPath, 0600);
 }
 
 void log_close() {
@@ -1713,7 +1713,7 @@ int main(int argc, char** argv) {
       while (!g_stop.load()) {
         int cfd = accept(srv, nullptr, nullptr);
         if (cfd < 0) {
-          if (errno == EINTR) continue;
+          if (errno == EINTR) { if (g_stop.load()) break; continue; }
           usleep(50000);
           continue;
         }
