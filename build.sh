@@ -110,7 +110,7 @@ APP="$STAGE/var/jb/Applications/AppleAuthImporter.app"
 xcrun -sdk iphoneos clang \
   -arch arm64e -miphoneos-version-min="$IOS_MIN_VER" -isysroot "$SDK" \
   -fobjc-arc -O2 -Wall -Wextra \
-  -framework UIKit -framework Foundation -framework UniformTypeIdentifiers \
+  -framework UIKit -framework Foundation \
   "$DIR/src/idroid_importer.m" \
   -o "$APP/AppleAuthImporter"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Info.plist"

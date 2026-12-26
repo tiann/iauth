@@ -80,8 +80,12 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
   by `POST /v1/fairplay/erase` (or the CLI `erase`). Keys are never written to logs. `idroid-fairplayd` only
   handles the user's own licensed apps; it performs no payment/entitlement bypass.
 - The home-screen **iAuth** app (`/var/jb/Applications/AppleAuthImporter.app`) is the normal way to
-  import: it picks a file with the iOS document picker, POSTs the bytes to `idroid-fairplayd`, shows the current
-  state and erases it. It is a sandboxed UIKit app without root; the daemon still owns the private files.
+  import: it uses an in-process local file browser (scanning and browsing **On My iPhone**, `iAuth`
+  `Documents`, `iDroidShare`, Downloads, and `/var/jb/tmp`, plus manual path entry and "Open in iAuth" from
+  Files) rather than `UIDocumentPickerViewController` (whose remote `DocumentManager.Service` stalls on a
+  blank full-screen canvas while `fileproviderd`/`bird` retries unsupported FPFS ACLs after iCloud sign-in),
+  POSTs the bytes to `idroid-fairplayd`, shows the current state, and erases it. It runs as a regular UIKit
+  app without root; the daemon still owns the private files.
 
 See [daemons-and-runtime.md](daemons-and-runtime.md#idroid-fairplayd-http-api-1270016968) for the API, import
 commands, state files and cleanup, and [the offline decrypt flow](../README.md#how-to-use) for the user steps.

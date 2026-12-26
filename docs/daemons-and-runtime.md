@@ -51,8 +51,13 @@ the package's own `AuthCompat` hook; do not expose it beyond loopback.
 | `POST /v1/fairplay/asset/remove` | JSON `{id}`; drops that job and its file. Ready/failed jobs are also kept for up to 30 minutes of inactivity. |
 
 The home-screen **iAuth** app (`/var/jb/Applications/AppleAuthImporter.app`,
-source `src/idroid_importer.m`) uses these same endpoints: it picks a `.fpauth` or 16-byte credential with
-`UIDocumentPickerViewController` and POSTs its bytes, shows the status, and erases with the same API.
+source `src/idroid_importer.m`) uses these same endpoints: it picks a `.fpauth` or 16-byte credential via an
+in-process local file browser (auto-detecting `.fpauth`/`IPATFPA1`/16-byte files under **On My iPhone**,
+`iAuth` `Documents`, `iDroidShare`, Downloads, and `/var/jb/tmp`, with folder navigation, manual path input,
+and "Open in iAuth" support via `scene:openURLContexts:`) and POSTs its bytes, shows the status, and erases
+with the same API. Using an in-process browser avoids `UIDocumentPickerViewController`'s out-of-process
+`DocumentManager.Service` stalling on a full-screen blank view while `fileproviderd`/`bird` retries
+unsupported FPFS ACLs on iDroid.
 Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
 For CSRF protection, mutating endpoints accept only `application/octet-stream` for
 `/v1/fairplay/import` and `application/json` for the other POSTs (415 otherwise); the app and
