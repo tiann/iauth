@@ -2417,6 +2417,8 @@ static std::atomic<int64_t> g_last_cfg_boot_ms{0};
 
 static bool dd_is_buy_path(NSString* path);
 static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf);
+static void dd_cache_sinfs(uint64_t itemId, NSString* bid, NSArray<NSData*>* sinfs);
+static NSArray<NSData*>* dd_extract_sinfs_array(id sinfsObj);
 static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint64_t* evidOut,
                                              uint64_t* dsidOut, NSString* __autoreleasing* hostOut,
                                              NSString* __autoreleasing* sfOut,
@@ -2668,6 +2670,14 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
         else if ([dp isKindOfClass:[NSString class]]) dpLen = [(NSString*)dp length];
         id sinfs = it0[@"sinfs"];
         if ([sinfs isKindOfClass:[NSArray class]]) sinfCnt = static_cast<int>([(NSArray*)sinfs count]);
+        NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(sinfs);
+        if (sinfBlobs.count > 0) {
+          NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
+          uint64_t respItemId = parse_u64_obj(it0[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]);
+          NSString* respBid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
+              ? md[@"softwareVersionBundleId"] : nil;
+          if (respItemId > 0 || respBid.length > 0) dd_cache_sinfs(respItemId, respBid, sinfBlobs);
+        }
         id au = it0[@"URL"] ?: it0[@"url"];
         if ([au isKindOfClass:[NSString class]]) {
           NSURL* parsed = [NSURL URLWithString:(NSString*)au];
@@ -2787,12 +2797,10 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                   NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
                   NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
                       ? md[@"softwareVersionBundleId"] : nil;
-                  NSArray* sinfs = [it0[@"sinfs"] isKindOfClass:[NSArray class]] ? it0[@"sinfs"] : nil;
-                  for (id entry in sinfs) {
-                    if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"sinf"] isKindOfClass:[NSData class]]) {
-                      dd_cache_sinf(itemId, bid, (NSData*)entry[@"sinf"]);
-                      break;
-                    }
+                  NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(it0[@"sinfs"]);
+                  if (sinfBlobs.count > 0) {
+                    dd_cache_sinf(itemId, bid, sinfBlobs[0]);
+                    dd_cache_sinfs(itemId, bid, sinfBlobs);
                   }
                 }
                 logf("Configurator buyProduct fallback OK (%s) item=%llu songs=%lu bytes=%lu",
@@ -3046,6 +3054,10 @@ static NSMutableDictionary<NSString*, NSString*>* g_dd_buy_hdrs = nil;
 static NSDictionary* g_dd_buy_body = nil;
 static NSMutableDictionary<NSNumber*, NSData*>* g_dd_sinf_by_item = nil;
 static NSMutableDictionary<NSString*, NSData*>* g_dd_sinf_by_bundle = nil;
+static NSMutableDictionary<NSNumber*, NSArray<NSData*>*>* g_dd_sinfs_by_item = nil;
+static NSMutableDictionary<NSString*, NSArray<NSData*>*>* g_dd_sinfs_by_bundle = nil;
+static NSMutableDictionary<NSNumber*, NSString*>* g_dd_fp_asset_by_item = nil;
+static NSMutableDictionary<NSString*, NSString*>* g_dd_fp_asset_by_bundle = nil;
 static __thread int t_in_dd_fetch = 0;
 
 static void dd_set_hdr_ci(NSMutableDictionary<NSString*, NSString*>* d, NSString* key, NSString* val) {
@@ -3308,6 +3320,7 @@ struct PlaintextAsset {
   NSArray<NSString*>* chunkHashes = nil;
   uint32_t chunkSize = 0;
   NSData* sinf = nil;
+  NSArray<NSData*>* sinfs = nil;
   const char* src = "none";
   long failCode = 0;
   int songs = 0;
@@ -3370,13 +3383,8 @@ static bool dd_parse_plaintext_plist(NSData* data, const char* srcTag, Plaintext
       out.chunkHashes = hashes;
     }
   }
-  NSArray* sinfs = [item[@"sinfs"] isKindOfClass:[NSArray class]] ? item[@"sinfs"] : nil;
-  for (id entry in sinfs) {
-    if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"sinf"] isKindOfClass:[NSData class]]) {
-      NSData* s = entry[@"sinf"];
-      if (s.length > 0) { out.sinf = s; break; }
-    }
-  }
+  out.sinfs = dd_extract_sinfs_array(item[@"sinfs"]);
+  if (out.sinfs.count > 0) out.sinf = out.sinfs[0];
   return true;
 }
 
@@ -3833,6 +3841,83 @@ static NSData* dd_load_sinf(uint64_t itemId, NSString* bid) {
 }
 
 
+static NSArray<NSData*>* dd_extract_sinfs_array(id sinfsObj) {
+  if (![sinfsObj isKindOfClass:[NSArray class]]) return nil;
+  NSMutableArray<NSData*>* out = [NSMutableArray array];
+  for (id entry in (NSArray*)sinfsObj) {
+    if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"sinf"] isKindOfClass:[NSData class]]) {
+      NSData* s = (NSData*)entry[@"sinf"];
+      if (s.length > 0) [out addObject:s];
+    }
+  }
+  return out.count > 0 ? out : nil;
+}
+
+static void dd_cache_sinfs(uint64_t itemId, NSString* bid, NSArray<NSData*>* sinfs) {
+  if (!sinfs.count) return;
+  NSArray<NSData*>* copy = [[NSArray alloc] initWithArray:sinfs copyItems:YES];
+  pthread_mutex_lock(&g_dd_mu);
+  if (!g_dd_sinfs_by_item) g_dd_sinfs_by_item = [NSMutableDictionary dictionary];
+  if (!g_dd_sinfs_by_bundle) g_dd_sinfs_by_bundle = [NSMutableDictionary dictionary];
+  if (itemId > 0) g_dd_sinfs_by_item[@(itemId)] = copy;
+  if (bid.length > 0) g_dd_sinfs_by_bundle[bid] = copy;
+  pthread_mutex_unlock(&g_dd_mu);
+}
+
+static NSArray<NSData*>* dd_load_sinfs(uint64_t itemId, NSString* bid) {
+  pthread_mutex_lock(&g_dd_mu);
+  NSArray<NSData*>* found = (itemId > 0 && g_dd_sinfs_by_item) ? g_dd_sinfs_by_item[@(itemId)] : nil;
+  if (!found && bid.length > 0 && g_dd_sinfs_by_bundle) found = g_dd_sinfs_by_bundle[bid];
+  pthread_mutex_unlock(&g_dd_mu);
+  return found.count > 0 ? found : nil;
+}
+
+static void dd_fairplay_remove_asset_id(NSString* assetId) {
+  if (!assetId.length) return;
+  NSData* body = [NSJSONSerialization dataWithJSONObject:@{@"id": assetId} options:0 error:nil];
+  if (!body.length) return;
+  int st = 0;
+  std::vector<uint8_t> resp;
+  (void)local_http_port(kFairplayPort, "POST", "/v1/fairplay/asset/remove", "application/json",
+                        body.bytes, body.length, &st, resp);
+}
+
+static void dd_fairplay_track_asset(uint64_t itemId, NSString* bid, NSString* assetId) {
+  if (!assetId.length) return;
+  NSString* prev = nil;
+  pthread_mutex_lock(&g_dd_mu);
+  if (!g_dd_fp_asset_by_item) g_dd_fp_asset_by_item = [NSMutableDictionary dictionary];
+  if (!g_dd_fp_asset_by_bundle) g_dd_fp_asset_by_bundle = [NSMutableDictionary dictionary];
+  if (itemId > 0) {
+    prev = g_dd_fp_asset_by_item[@(itemId)];
+    g_dd_fp_asset_by_item[@(itemId)] = [assetId copy];
+  }
+  if (bid.length > 0) {
+    if (!prev) prev = g_dd_fp_asset_by_bundle[bid];
+    g_dd_fp_asset_by_bundle[bid] = [assetId copy];
+  }
+  pthread_mutex_unlock(&g_dd_mu);
+  if (prev.length && ![prev isEqualToString:assetId]) {
+    dd_fairplay_remove_asset_id(prev);
+  }
+}
+
+static NSString* dd_fairplay_pop_asset(uint64_t itemId, NSString* bid) {
+  NSString* found = nil;
+  pthread_mutex_lock(&g_dd_mu);
+  if (itemId > 0 && g_dd_fp_asset_by_item) {
+    found = g_dd_fp_asset_by_item[@(itemId)];
+    if (found) [g_dd_fp_asset_by_item removeObjectForKey:@(itemId)];
+  }
+  if (bid.length > 0 && g_dd_fp_asset_by_bundle) {
+    NSString* byBid = g_dd_fp_asset_by_bundle[bid];
+    if (!found) found = byBid;
+    if (byBid && (!found || [byBid isEqualToString:found])) [g_dd_fp_asset_by_bundle removeObjectForKey:bid];
+  }
+  pthread_mutex_unlock(&g_dd_mu);
+  return found;
+}
+
 // Offline FairPlay daemon (127.0.0.1:6968).  It only applies when the user has imported
 // an authorization: its status says available=no without one, so the old install path is
 // left exactly as it was for every other device.
@@ -3847,17 +3932,28 @@ static bool dd_fairplay_available(void) {
   return [obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"available"] boolValue];
 }
 
-// Ask the daemon to fetch and decrypt the source IPA.  It returns when the file is ready
-// to be served (or failed); appstored then downloads that local file itself.
-static bool dd_fairplay_prepare_asset(NSString* sourceURL, uint64_t itemId, NSString* bid,
+// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
+// It returns when the file is ready to be served (or failed); appstored then downloads
+// that local file itself.
+static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                      uint64_t itemId, NSString* bid,
                                       NSString* __autoreleasing* outURL, uint64_t* outSize,
                                       bool* outPlaintextVerified, bool* outPassthrough) {
   if (!sourceURL.length) return false;
-  NSDictionary* req = @{
+  NSMutableDictionary* req = [NSMutableDictionary dictionaryWithDictionary:@{
     @"url": sourceURL,
     @"item_id": [NSString stringWithFormat:@"%llu", static_cast<unsigned long long>(itemId)],
     @"bundle_id": bid ?: @"",
-  };
+  }];
+  if (sinfs.count > 0) {
+    NSMutableArray<NSString*>* b64 = [NSMutableArray arrayWithCapacity:sinfs.count];
+    for (NSData* s in sinfs) {
+      if ([s isKindOfClass:[NSData class]] && s.length > 0) {
+        [b64 addObject:[s base64EncodedStringWithOptions:0]];
+      }
+    }
+    if (b64.count > 0) req[@"sinfs"] = b64;
+  }
   NSData* body = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
   int st = 0;
   std::vector<uint8_t> resp;
@@ -3878,9 +3974,17 @@ static bool dd_fairplay_prepare_asset(NSString* sourceURL, uint64_t itemId, NSSt
   NSString* statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
   const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
   for (;;) {
+    if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
+      logf("FairPlay asset cancelled item=%llu id=%s", static_cast<unsigned long long>(itemId),
+           assetId.UTF8String ?: "?");
+      dd_fairplay_remove_asset_id(assetId);
+      return false;
+    }
     if (monotonic_ms() >= deadline) {
       logf("FairPlay asset timeout item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
+      dd_fairplay_remove_asset_id(assetId);
       return false;
     }
     int sst = 0;
@@ -3896,6 +4000,7 @@ static bool dd_fairplay_prepare_asset(NSString* sourceURL, uint64_t itemId, NSSt
     NSDictionary* dict = (NSDictionary*)so;
     NSString* state = [dict[@"state"] isKindOfClass:[NSString class]] ? dict[@"state"] : nil;
     if ([state isEqualToString:@"ready"]) {
+      dd_fairplay_track_asset(itemId, bid, assetId);
       if (outURL) *outURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/asset/%@",
                                                         kFairplayPort, assetId];
       if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
@@ -3907,6 +4012,7 @@ static bool dd_fairplay_prepare_asset(NSString* sourceURL, uint64_t itemId, NSSt
       NSString* err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
       logf("FairPlay asset failed item=%llu error=%s", static_cast<unsigned long long>(itemId),
            err.UTF8String ?: "?");
+      dd_fairplay_remove_asset_id(assetId);
       return false;
     }
     usleep(200000);
@@ -4016,6 +4122,7 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
         NSDictionary* pdict = (NSDictionary*)pprops;
         PlaintextAsset asset;
         bool haveAsset = false;
+        bool isLoopback = false;
         if (dpLen > 0) {
           haveAsset = dd_fetch_plaintext_ipa(itemId, evid, dsid, sf, asset) && asset.url.length > 0;
         } else {
@@ -4024,6 +4131,11 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
           if ([pu isKindOfClass:[NSURL class]]) us = [(NSURL*)pu absoluteString];
           else if ([pu isKindOfClass:[NSString class]]) us = (NSString*)pu;
           if (us.length > 0) {
+            NSURL* parsedPU = [NSURL URLWithString:us];
+            NSString* puHost = parsedPU.host.lowercaseString;
+            isLoopback = [puHost isEqualToString:@"127.0.0.1"] ||
+                         [puHost isEqualToString:@"localhost"] ||
+                         [puHost isEqualToString:@"::1"];
             asset.url = us;
             asset.fileSize = bytesTotal;
             if ([pdict[@"sinf"] isKindOfClass:[NSData class]]) asset.sinf = (NSData*)pdict[@"sinf"];
@@ -4034,17 +4146,35 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
         }
 
         bool fairplayDone = false;
-        if (haveAsset && dd_fairplay_available()) {
+        if (haveAsset && !isLoopback && dd_fairplay_available()) {
+          NSArray<NSData*>* sinfsToSend = nil;
+          if (asset.sinfs.count > 0) {
+            sinfsToSend = asset.sinfs;
+          } else {
+            NSArray<NSData*>* cached = dd_load_sinfs(itemId, bid);
+            if (asset.sinf.length > 0) {
+              if (cached.count > 0 && [cached[0] isEqualToData:asset.sinf]) sinfsToSend = cached;
+              else sinfsToSend = @[asset.sinf];
+            } else if (cached.count > 0) {
+              sinfsToSend = cached;
+            } else {
+              NSData* single = dd_load_sinf(itemId, bid);
+              if (single.length > 0) sinfsToSend = @[single];
+            }
+          }
           NSString* localURL = nil;
           uint64_t newSize = 0;
           bool verified = false, passthrough = false;
-          if (dd_fairplay_prepare_asset(asset.url, itemId, bid, &localURL, &newSize, &verified, &passthrough)) {
+          if (dd_fairplay_prepare_asset(self, asset.url, sinfsToSend, itemId, bid,
+                                        &localURL, &newSize, &verified, &passthrough)) {
             if (dd_rewrite_package_asset(pkg, pprops, localURL, newSize, asset.uncompressedSize,
                                          nil, 0, asset.sinf, itemId, bid)) {
               fairplayDone = true;
-              logf("FairPlay asset OK item=%llu bytes=%llu verified=%d passthrough=%d",
+              logf("FairPlay asset OK item=%llu bytes=%llu sinfs=%lu verified=%d passthrough=%d",
                    static_cast<unsigned long long>(itemId),
-                   static_cast<unsigned long long>(newSize), verified ? 1 : 0, passthrough ? 1 : 0);
+                   static_cast<unsigned long long>(newSize),
+                   static_cast<unsigned long>(sinfsToSend.count),
+                   verified ? 1 : 0, passthrough ? 1 : 0);
             }
           } else {
             logf("FairPlay asset unavailable item=%llu; keeping the original download path",
@@ -4084,6 +4214,13 @@ static void hook_app_inst_main(id self, SEL _cmd) {
         NSDictionary* idict = (NSDictionary*)iprops;
         itemId = parse_u64_obj(idict[@"item_id"] ?: idict[@"adam_id"]);
         if ([idict[@"bundle_id"] isKindOfClass:[NSString class]]) bid = idict[@"bundle_id"];
+      }
+      NSString* fpAssetId = dd_fairplay_pop_asset(itemId, bid);
+      if (fpAssetId.length > 0) {
+        NSString* idCopy = [fpAssetId copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          dd_fairplay_remove_asset_id(idCopy);
+        });
       }
       NSData* cachedSinf = dd_load_sinf(itemId, bid);
       if (cachedSinf.length > 0 && [pprops isKindOfClass:[NSDictionary class]]) {

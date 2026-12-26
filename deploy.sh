@@ -62,7 +62,7 @@ RUN_AS_PANEL '
     comm=$(cat /proc/$p/comm 2>/dev/null || true)
     case "$comm" in
       sh|run-as|su|ps|cat|grep) continue ;;
-      *libikernel*|*ikernel*|launchd|idroid-anisette*|idroid-nacd*)
+      *libikernel*|*ikernel*|launchd|idroid-anisette*|idroid-nacd*|idroid-fairplay*)
         kill -9 $p 2>/dev/null || true
         ;;
     esac

@@ -65,7 +65,9 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
   to match where the image has that table; the daemon rebuilds the IPA out of place and sets `cryptid` to 0. It
   does not re-sign the app and leaves the original IPA untouched.
 - When `AuthCompat.dylib` starts an `AppInstallDownloadTask` and `idroid-fairplayd` reports `available`, the hook
-  has the daemon download and decrypt the source IPA, then points `package_url` at the daemon's loopback asset.
+  posts the source URL together with the store-delivered `sinf` data; the daemon downloads the CDN IPA, injects
+  `SC_Info/*.sinf` when absent, decrypts offline, and `AuthCompat.dylib` points `package_url` at the daemon's
+  loopback asset (releasing it once `AppInstallInstallTask` starts).
   `appstored` still performs its normal local download and `installd` install. Both the normal `dp=0` source URL
   and the Configurator `dp>0` asset path are handled. The old path is left byte-for-byte unchanged when no
   authorization is imported, when it does not match this IPA, or when decryption fails.

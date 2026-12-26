@@ -36,6 +36,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <set>
 #include <signal.h>
 #include <string>
 #include <sys/socket.h>
@@ -46,16 +47,25 @@
 #include <utility>
 #include <vector>
 
+#include "core/bytes.h"
 #include "core/crypto.h"
 #include "core/error.h"
 #include "core/fmt.h"
+#include "core/fs.h"
+#include "core/plist.h"
+#include "core/strings.h"
+#include "core/zip.h"
 #include "fairplay/fairplay_api.h"
 #include "fairplay/fairplay_authorization.h"
 #include "fairplay/fairplay_credential.h"
 
 #ifndef IDROID_PKG_VERSION
-#define IDROID_PKG_VERSION "0.5.0"
+#define IDROID_PKG_VERSION "0.6.0"
 #endif
+
+@interface IDroidFairPlayDownloadDelegate : NSObject <NSURLSessionTaskDelegate>
+@property (nonatomic, assign) BOOL blockedRedirect;
+@end
 
 namespace {
 
@@ -66,15 +76,24 @@ constexpr const char* kLogBackupPath = "/var/jb/tmp/fairplayd.log.1";
 constexpr off_t kLogMaxBytes = 512 * 1024;
 constexpr size_t kMaxImportBytes = 16u << 20;
 constexpr size_t kMaxHttpBodyBytes = 16u << 20;
+constexpr size_t kMaxSinfCount = 64;
+constexpr size_t kMaxSingleSinfBytes = 1u << 20;
+constexpr size_t kMaxTotalSinfBytes = 4u << 20;
+constexpr size_t kMaxRunningJobs = 4;
 constexpr int kJobTtlSeconds = 30 * 60;
 
 std::string g_state_dir = kDefaultStateDir;
 uint16_t g_port = kDefaultPort;
+bool g_allow_insecure_url = false;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_log_stderr{false};
 
 std::mutex g_log_mu;
+std::mutex g_auth_mu;
+std::mutex g_decrypt_mu;
 FILE* g_log_fp = nullptr;
+
+void handle_signal(int) { g_stop.store(true); }
 
 void logf(const char* fmt, ...) {
   struct timeval tv{};
@@ -224,13 +243,14 @@ bool import_authorization_bytes(const std::vector<uint8_t>& bytes, bool replace,
     if (error) *error = "invalid authorization size";
     return false;
   }
-  if (!ensure_private_dir(fairplay_dir())) {
+  std::lock_guard<std::mutex> auth_lk(g_auth_mu);
+  if (!ensure_state_dir(g_state_dir) || !ensure_private_dir(fairplay_dir())) {
     if (error) *error = "cannot prepare authorization directory";
     return false;
   }
-  std::string staged = path_join(fairplay_dir(), ".import.fpauth");
+  std::string staged = path_join(fairplay_dir(), ".import." + ensure_token() + ".fpauth");
   unlink(staged.c_str());
-  int fd = open(staged.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  int fd = open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (fd < 0) {
     if (error) *error = "cannot stage authorization";
     return false;
@@ -262,6 +282,11 @@ bool import_authorization_bytes(const std::vector<uint8_t>& bytes, bool replace,
 }
 
 bool import_credential_bytes(const std::vector<uint8_t>& bytes, std::string* error) {
+  std::lock_guard<std::mutex> auth_lk(g_auth_mu);
+  if (!ensure_state_dir(g_state_dir) || !ensure_private_dir(fairplay_dir())) {
+    if (error) *error = "cannot prepare authorization directory";
+    return false;
+  }
   try {
     ipa::fairplay::credential_import_saved(g_state_dir, ipa::BytesView(bytes.data(), bytes.size()));
     return true;
@@ -272,6 +297,7 @@ bool import_credential_bytes(const std::vector<uint8_t>& bytes, std::string* err
 }
 
 size_t erase_authorization() {
+  std::lock_guard<std::mutex> auth_lk(g_auth_mu);
   size_t removed = 0;
   std::string path = ipa::fairplay::authorization_saved_path_for(g_state_dir);
   if (unlink(path.c_str()) == 0) ++removed;
@@ -299,7 +325,6 @@ struct Job {
   int64_t created_ms = 0;
   int64_t updated_ms = 0;
   int64_t last_access_ms = 0;
-  bool removed = false;
 };
 
 std::map<std::string, Job> g_jobs;
@@ -332,9 +357,19 @@ NSDictionary* job_status_json(const Job& j) {
   return d;
 }
 
-void update_job(const std::string& id, const Job& value) {
+bool job_is_active(const std::string& id) {
   std::lock_guard<std::mutex> lk(g_jobs_mu);
-  g_jobs[id] = value;
+  return g_jobs.find(id) != g_jobs.end();
+}
+
+bool update_job_if_active(const std::string& id, const Job& value) {
+  std::lock_guard<std::mutex> lk(g_jobs_mu);
+  auto it = g_jobs.find(id);
+  if (it == g_jobs.end()) return false;
+  int64_t prev_access = it->second.last_access_ms;
+  it->second = value;
+  if (prev_access > it->second.last_access_ms) it->second.last_access_ms = prev_access;
+  return true;
 }
 
 void cleanup_jobs(bool remove_all) {
@@ -374,14 +409,101 @@ std::string hash_file_sha256(const std::string& path) {
   return hex_lower(digest.data(), digest.size());
 }
 
+bool is_ip_literal_or_local_host(NSString* host) {
+  if (!host.length) return true;
+  NSString* low = host.lowercaseString;
+  if ([low isEqualToString:@"localhost"] || [low hasSuffix:@".localhost"] ||
+      [low hasSuffix:@".local"] || [low hasSuffix:@".internal"]) {
+    return true;
+  }
+  const char* c = low.UTF8String;
+  if (!c) return true;
+  if (strchr(c, ':') != nullptr || c[0] == '[') return true;
+  struct in_addr v4{};
+  if (inet_aton(c, &v4) != 0) return true;
+  return false;
+}
+
+bool is_apple_cdn_host(NSString* host) {
+  if (!host.length) return false;
+  NSString* low = host.lowercaseString;
+  return [low hasSuffix:@".apple.com"] || [low hasSuffix:@".mzstatic.com"] ||
+         [low hasSuffix:@".cdn-apple.com"];
+}
+
+bool is_allowed_download_url(NSURL* url, bool is_redirect) {
+  if (!url) return false;
+  NSString* scheme = url.scheme.lowercaseString;
+  NSString* host = url.host.lowercaseString;
+  if (!scheme.length || !host.length) return false;
+  if (g_allow_insecure_url) {
+    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+  }
+  if (![scheme isEqualToString:@"https"]) return false;
+  if (is_ip_literal_or_local_host(host)) return false;
+  if (!is_redirect && !is_apple_cdn_host(host)) return false;
+  return true;
+}
+
+bool move_file_private(const char* src, const std::string& dst, std::string* error) {
+  unlink(dst.c_str());
+  if (rename(src, dst.c_str()) == 0) {
+    chmod(dst.c_str(), 0600);
+    return true;
+  }
+  if (errno != EXDEV) {
+    if (error) *error = "cannot save download (errno " + std::to_string(errno) + ")";
+    return false;
+  }
+  int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+  if (in_fd < 0) {
+    if (error) *error = "cannot read temporary download (errno " + std::to_string(errno) + ")";
+    return false;
+  }
+  int out_fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (out_fd < 0) {
+    int e = errno;
+    close(in_fd);
+    if (error) *error = "cannot create destination download (errno " + std::to_string(e) + ")";
+    return false;
+  }
+  std::vector<uint8_t> buf(256 * 1024);
+  bool ok = true;
+  int last_err = 0;
+  for (;;) {
+    ssize_t r = read(in_fd, buf.data(), buf.size());
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) { ok = false; last_err = errno; break; }
+    if (r == 0) break;
+    size_t off = 0;
+    while (off < static_cast<size_t>(r)) {
+      ssize_t w = write(out_fd, buf.data() + off, static_cast<size_t>(r) - off);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) { ok = false; last_err = errno; break; }
+      off += static_cast<size_t>(w);
+    }
+    if (!ok) break;
+  }
+  if (ok && fchmod(out_fd, 0600) != 0) { ok = false; last_err = errno; }
+  close(in_fd);
+  close(out_fd);
+  if (!ok) {
+    unlink(dst.c_str());
+    if (error) *error = "cannot copy download across filesystems (errno " + std::to_string(last_err) + ")";
+    return false;
+  }
+  unlink(src);
+  return true;
+}
+
 bool download_to_file(const std::string& url_text,
                       const std::vector<std::pair<std::string, std::string>>& headers,
                       const std::string& destination, std::string* error) {
   @autoreleasepool {
     NSString* url_string = [NSString stringWithUTF8String:url_text.c_str()];
     NSURL* url = url_string.length ? [NSURL URLWithString:url_string] : nil;
-    if (!url || !url.scheme.length || !url.host.length) {
-      if (error) *error = "invalid source URL";
+    if (!is_allowed_download_url(url, false)) {
+      if (error) *error = "disallowed source URL";
       return false;
     }
     NSURLSessionConfiguration* config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -390,7 +512,8 @@ bool download_to_file(const std::string& url_text,
     config.HTTPShouldSetCookies = NO;
     config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
     config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    NSURLSession* session = [NSURLSession sessionWithConfiguration:config];
+    IDroidFairPlayDownloadDelegate* delegate = [[IDroidFairPlayDownloadDelegate alloc] init];
+    NSURLSession* session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
 
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
@@ -406,24 +529,33 @@ bool download_to_file(const std::string& url_text,
 
     __block std::string local_error;
     __block long status = 0;
+    __block bool is_http = false;
     __block bool moved = false;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     NSURLSessionDownloadTask* task = [session
         downloadTaskWithRequest:request
               completionHandler:^(NSURL* location, NSURLResponse* response, NSError* err) {
                 @autoreleasepool {
-                  if ([response isKindOfClass:[NSHTTPURLResponse class]])
+                  if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                    is_http = true;
                     status = [(NSHTTPURLResponse*)response statusCode];
-                  if (err) {
-                    local_error = std::string([[err localizedDescription] UTF8String] ?: "download failed");
+                  }
+                  if (delegate.blockedRedirect) {
+                    local_error = "disallowed redirect URL";
+                  } else if (err) {
+                    const char* dom = err.domain.UTF8String ?: "NSError";
+                    local_error = std::string("download error ") + dom + ":" +
+                                  std::to_string(static_cast<long>(err.code));
+                  } else if (!is_http) {
+                    local_error = "non-HTTP download response";
+                  } else if (status != 200) {
+                    local_error = "download HTTP " + std::to_string(status);
                   } else if (!location) {
                     local_error = "download produced no file";
-                  } else if (status && status != 200) {
-                    local_error = "download HTTP " + std::to_string(status);
                   } else {
-                    unlink(destination.c_str());
-                    if (rename(location.path.fileSystemRepresentation, destination.c_str()) != 0) {
-                      local_error = "cannot save download (errno " + std::to_string(errno) + ")";
+                    std::string move_err;
+                    if (!move_file_private(location.fileSystemRepresentation, destination, &move_err)) {
+                      local_error = move_err;
                     } else {
                       moved = true;
                     }
@@ -435,7 +567,7 @@ bool download_to_file(const std::string& url_text,
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, int64_t(3600) * NSEC_PER_SEC);
     if (dispatch_semaphore_wait(sem, deadline) != 0) {
       [task cancel];
-      [session finishTasksAndInvalidate];
+      [session invalidateAndCancel];
       if (error) *error = "download timed out";
       return false;
     }
@@ -449,6 +581,136 @@ bool download_to_file(const std::string& url_text,
       return false;
     }
     return true;
+  }
+}
+
+bool is_safe_relative_ipa_path(const std::string& rel) {
+  if (rel.empty() || rel.front() == '/' || rel.find('\\') != std::string::npos ||
+      rel.find('\0') != std::string::npos) {
+    return false;
+  }
+  for (const auto& part : ipa::str::split(rel, '/')) {
+    if (part.empty() || part == "." || part == "..") return false;
+  }
+  return true;
+}
+
+// Raw App Store CDN IPAs do not embed buyer-specific SC_Info/*.sinf entries; Apple
+// delivers SINF out of band in the buyProduct / DownloadDispatch plist.  When the
+// caller provides store SINF bytes and the IPA does not already carry those entries,
+// repackage with raw_copy() + SINF entries before invoking iOSStore's FairPlay engine.
+bool inject_sinfs_if_needed(const std::string& source, const std::string& patched,
+                            const std::vector<ipa::Bytes>& sinfs, bool* used_patched,
+                            std::string* error) {
+  if (used_patched) *used_patched = false;
+  if (sinfs.empty()) return true;
+  try {
+    ipa::zip::Archive archive = ipa::zip::Archive::open_file(source);
+    std::optional<std::string> bundle;
+    std::optional<size_t> info_index;
+    std::optional<size_t> manifest_index;
+    std::set<std::string> nonempty_entries;
+    for (size_t i = 0; i < archive.size(); ++i) {
+      const ipa::zip::Entry& e = archive.entry(i);
+      std::string name = ipa::str::utf8_lossy(e.name);
+      auto parts = ipa::str::split(name, '/');
+      if (parts.size() == 3 && parts[0] == "Payload" && parts[1].ends_with(".app") &&
+          parts[1].size() > 4 && parts[2] == "Info.plist" && !info_index) {
+        bundle = parts[1];
+        info_index = i;
+      }
+      if (e.size > 0) nonempty_entries.insert(name);
+    }
+    if (!bundle || !info_index) return true;
+
+    const std::string manifest_path = "Payload/" + *bundle + "/SC_Info/Manifest.plist";
+    for (size_t i = 0; i < archive.size(); ++i) {
+      if (ipa::str::utf8_lossy(archive.entry(i).name) == manifest_path) {
+        manifest_index = i;
+        break;
+      }
+    }
+
+    std::vector<std::string> target_paths;
+    if (manifest_index) {
+      ipa::Bytes mbytes = archive.read(*manifest_index, 4 * 1024 * 1024);
+      ipa::Plist manifest = ipa::Plist::parse(mbytes);
+      const ipa::Plist* sp = manifest.get("SinfPaths");
+      const ipa::Plist::Array* arr = sp ? sp->as_array() : nullptr;
+      if (arr && !arr->empty()) {
+        for (const ipa::Plist& v : *arr) {
+          const std::string* rel = v.as_string();
+          if (!rel || !is_safe_relative_ipa_path(*rel)) {
+            if (error) *error = "invalid IPA SINF manifest path";
+            return false;
+          }
+          target_paths.push_back("Payload/" + *bundle + "/" + *rel);
+        }
+      }
+    }
+    if (target_paths.empty()) {
+      ipa::Bytes ibytes = archive.read(*info_index, 4 * 1024 * 1024);
+      ipa::Plist info = ipa::Plist::parse(ibytes);
+      const ipa::Plist* exec = info.get("CFBundleExecutable");
+      const std::string* name = exec ? exec->as_string() : nullptr;
+      if (!name || !is_safe_relative_ipa_path(*name) || name->find('/') != std::string::npos) {
+        return true;
+      }
+      target_paths.push_back("Payload/" + *bundle + "/SC_Info/" + *name + ".sinf");
+    }
+
+    bool all_present = true;
+    for (const auto& p : target_paths) {
+      if (!nonempty_entries.contains(p)) {
+        all_present = false;
+        break;
+      }
+    }
+    if (all_present) return true;
+
+    if (sinfs.size() < target_paths.size()) {
+      if (error) *error = "store SINF count does not match IPA Manifest.plist SinfPaths";
+      return false;
+    }
+
+    std::map<std::string, const ipa::Bytes*> replacements;
+    for (size_t i = 0; i < target_paths.size(); ++i) {
+      if (!nonempty_entries.contains(target_paths[i])) {
+        replacements.emplace(target_paths[i], &sinfs[i]);
+      }
+    }
+    if (replacements.empty()) return true;
+
+    unlink(patched.c_str());
+    {
+      ipa::fs::File out_file = ipa::fs::File::create(patched, 0600);
+      ipa::zip::Writer writer(out_file);
+      for (size_t i = 0; i < archive.size(); ++i) {
+        std::string name = ipa::str::utf8_lossy(archive.entry(i).name);
+        if (replacements.contains(name)) continue;
+        writer.raw_copy(archive, i);
+      }
+      ipa::zip::FileOptions opts;
+      opts.method = ipa::zip::kDeflated;
+      opts.unix_mode = 0644;
+      for (const auto& [path, bytes] : replacements) {
+        writer.start_file(path, opts);
+        writer.write(*bytes);
+      }
+      writer.finish();
+      out_file.sync();
+    }
+    chmod(patched.c_str(), 0600);
+    if (used_patched) *used_patched = true;
+    return true;
+  } catch (const ipa::Error& e) {
+    unlink(patched.c_str());
+    if (error) *error = e.full();
+    return false;
+  } catch (const std::exception& e) {
+    unlink(patched.c_str());
+    if (error) *error = e.what();
+    return false;
   }
 }
 
@@ -502,33 +764,50 @@ bool decrypt_once(const std::string& source, const std::string& output,
 }
 
 void job_worker(std::string id, std::string url_text,
-                std::vector<std::pair<std::string, std::string>> headers, uint64_t item_id,
+                std::vector<std::pair<std::string, std::string>> headers,
+                std::vector<ipa::Bytes> sinfs, uint64_t item_id,
                 std::string bundle_id) {
+  auto wipe_sinfs = [&] {
+    for (auto& s : sinfs) ipa::secure_zero(s);
+    sinfs.clear();
+  };
   @autoreleasepool {
     std::string source = path_join(work_dir(), id + ".source.ipa");
+    std::string patched = path_join(work_dir(), id + ".patched.ipa");
     std::string output = path_join(work_dir(), id + ".ipa");
-    unlink(source.c_str());
+    auto cleanup_temp = [&] {
+      unlink(source.c_str());
+      unlink(patched.c_str());
+    };
+    cleanup_temp();
     unlink(output.c_str());
 
     Job job;
     {
       std::lock_guard<std::mutex> lk(g_jobs_mu);
       auto it = g_jobs.find(id);
-      if (it == g_jobs.end()) return;
+      if (it == g_jobs.end()) { wipe_sinfs(); return; }
       job = it->second;
     }
     int64_t started = now_ms();
 
     std::string err;
     bool downloaded = download_to_file(url_text, headers, source, &err);
+    if (!job_is_active(id)) {
+      cleanup_temp();
+      unlink(output.c_str());
+      wipe_sinfs();
+      return;
+    }
     if (!downloaded) {
       job.state = "failed";
       job.error = "download: " + err;
       job.updated_ms = job.last_access_ms = now_ms();
-      update_job(id, job);
+      update_job_if_active(id, job);
       logf("FAIL   id=%s item=%llu bundle=%s download: %s", id.c_str(),
            static_cast<unsigned long long>(item_id), bundle_id.c_str(), err.c_str());
-      unlink(source.c_str());
+      cleanup_temp();
+      wipe_sinfs();
       return;
     }
     struct stat source_st{};
@@ -536,17 +815,59 @@ void job_worker(std::string id, std::string url_text,
       job.state = "failed";
       job.error = "downloaded IPA is empty";
       job.updated_ms = job.last_access_ms = now_ms();
-      update_job(id, job);
-      unlink(source.c_str());
+      update_job_if_active(id, job);
+      cleanup_temp();
+      wipe_sinfs();
       return;
     }
-    logf("DL     id=%s item=%llu bundle=%s bytes=%lld", id.c_str(),
-         static_cast<unsigned long long>(item_id), bundle_id.c_str(), static_cast<long long>(source_st.st_size));
+    logf("DL     id=%s item=%llu bundle=%s bytes=%lld sinfs=%zu", id.c_str(),
+         static_cast<unsigned long long>(item_id), bundle_id.c_str(),
+         static_cast<long long>(source_st.st_size), sinfs.size());
 
+    // Serialize heavy SINF-injection + FairPlay decryption to keep peak RAM/disk bounded.
     ipa::fairplay::IpaDecryptResult result{};
     bool passthrough = false;
-    err.clear();
-    bool ok = decrypt_once(source, output, std::nullopt, &result, &err, &passthrough);
+    bool ok = false;
+    {
+      std::lock_guard<std::mutex> dec_lk(g_decrypt_mu);
+      if (!job_is_active(id)) {
+        cleanup_temp();
+        unlink(output.c_str());
+        wipe_sinfs();
+        return;
+      }
+      bool used_patched = false;
+      err.clear();
+      if (!inject_sinfs_if_needed(source, patched, sinfs, &used_patched, &err)) {
+        job.state = "failed";
+        job.error = err.empty() ? "SINF injection failed" : ("sinf: " + err);
+        job.updated_ms = job.last_access_ms = now_ms();
+        update_job_if_active(id, job);
+        logf("FAIL   id=%s item=%llu bundle=%s %s", id.c_str(),
+             static_cast<unsigned long long>(item_id), bundle_id.c_str(), job.error.c_str());
+        cleanup_temp();
+        unlink(output.c_str());
+        wipe_sinfs();
+        return;
+      }
+      wipe_sinfs();
+      if (!job_is_active(id)) {
+        cleanup_temp();
+        unlink(output.c_str());
+        return;
+      }
+      const std::string& decrypt_input = used_patched ? patched : source;
+      err.clear();
+      ok = decrypt_once(decrypt_input, output, std::nullopt, &result, &err, &passthrough);
+      if (used_patched) unlink(patched.c_str());
+    }
+
+    if (!job_is_active(id)) {
+      cleanup_temp();
+      unlink(output.c_str());
+      return;
+    }
+
     struct stat output_st{};
     if (!ok && passthrough) {
       // The IPA carries no encrypted Mach-O image: serve the untouched download.
@@ -555,10 +876,11 @@ void job_worker(std::string id, std::string url_text,
         job.state = "failed";
         job.error = std::string("passthrough rename failed: ") + strerror(errno);
         job.updated_ms = job.last_access_ms = now_ms();
-        update_job(id, job);
-        unlink(source.c_str());
+        update_job_if_active(id, job);
+        cleanup_temp();
         return;
       }
+      chmod(output.c_str(), 0600);
       job.passthrough = true;
       job.plaintext_verified = false;
       job.encrypted_images = 0;
@@ -568,13 +890,14 @@ void job_worker(std::string id, std::string url_text,
       job.state = "failed";
       job.error = err.empty() ? "decryption failed" : err;
       job.updated_ms = job.last_access_ms = now_ms();
-      update_job(id, job);
+      update_job_if_active(id, job);
       logf("FAIL   id=%s item=%llu bundle=%s decrypt: %s", id.c_str(),
            static_cast<unsigned long long>(item_id), bundle_id.c_str(), job.error.c_str());
-      unlink(source.c_str());
+      cleanup_temp();
       unlink(output.c_str());
       return;
     } else {
+      chmod(output.c_str(), 0600);
       job.passthrough = false;
       job.plaintext_verified = result.plaintext_verified;
       job.encrypted_images = result.encrypted_images;
@@ -587,7 +910,7 @@ void job_worker(std::string id, std::string url_text,
       job.state = "failed";
       job.error = "decrypted IPA is missing";
       job.updated_ms = job.last_access_ms = now_ms();
-      update_job(id, job);
+      update_job_if_active(id, job);
       unlink(output.c_str());
       return;
     }
@@ -596,7 +919,11 @@ void job_worker(std::string id, std::string url_text,
     job.state = "ready";
     job.error.clear();
     job.updated_ms = job.last_access_ms = now_ms();
-    update_job(id, job);
+    if (!update_job_if_active(id, job)) {
+      cleanup_temp();
+      unlink(output.c_str());
+      return;
+    }
     logf("READY  id=%s item=%llu bundle=%s bytes=%llu images=%llu pages=%llu plaintext_verified=%d passthrough=%d ms=%lld",
          id.c_str(), static_cast<unsigned long long>(item_id), bundle_id.c_str(),
          static_cast<unsigned long long>(job.size),
@@ -696,14 +1023,15 @@ bool parse_http_request(int fd, HttpRequest* out) {
           size_t colon = h.find(':');
           if (colon != std::string::npos) {
             std::string key = lower_ascii(h.substr(0, colon));
-            std::string val = h.substr(colon + 1);
-            size_t s = 0;
-            while (s < val.size() && (val[s] == ' ' || val[s] == '\t')) ++s;
+            std::string val = std::string(ipa::str::trim(h.substr(colon + 1)));
+            if (key == "transfer-encoding") return false;
             if (key == "content-length") {
-              content_length = static_cast<size_t>(strtoull(val.c_str() + s, nullptr, 10));
-              if (content_length > kMaxHttpBodyBytes) return false;
+              if (!ipa::str::all_digits(val)) return false;
+              auto parsed = ipa::str::parse_u64(val);
+              if (!parsed || *parsed > kMaxHttpBodyBytes) return false;
+              content_length = static_cast<size_t>(*parsed);
             }
-            out->headers[key] = val.substr(s);
+            out->headers[key] = val;
           }
           lp = next;
         }
@@ -723,6 +1051,7 @@ bool parse_http_request(int fd, HttpRequest* out) {
   if (content_length)
     out->body.assign(buf.begin() + static_cast<std::ptrdiff_t>(header_end),
                      buf.begin() + static_cast<std::ptrdiff_t>(header_end + content_length));
+  ipa::secure_zero(buf);
   return true;
 }
 
@@ -769,24 +1098,26 @@ void handle_status(int fd) {
   reply_json(fd, 200, "OK", d);
 }
 
-void handle_import(int fd, const HttpRequest& rq) {
+void handle_import(int fd, HttpRequest& rq) {
   bool replace = query_param(rq.query, "replace") == "1";
   std::string err;
   bool ok = false;
   const char* kind = "authorization";
-  if (rq.body.size() == 16) {
+  const size_t body_size = rq.body.size();
+  if (body_size == 16) {
     kind = "credential";
     ok = import_credential_bytes(rq.body, &err);
   } else {
     ok = import_authorization_bytes(rq.body, replace, &err);
   }
+  ipa::secure_zero(rq.body);
   if (!ok) {
     reply_json(fd, 400, "Bad Request", @{@"ok": @NO,
                                           @"error": [NSString stringWithUTF8String:err.c_str()]});
-    logf("IMPORT failed kind=%s bytes=%zu", kind, rq.body.size());
+    logf("IMPORT failed kind=%s bytes=%zu", kind, body_size);
     return;
   }
-  logf("IMPORT ok kind=%s bytes=%zu", kind, rq.body.size());
+  logf("IMPORT ok kind=%s bytes=%zu", kind, body_size);
   reply_json(fd, 200, "OK", @{@"ok": @YES, @"kind": [NSString stringWithUTF8String:kind]});
 }
 
@@ -848,20 +1179,36 @@ bool serve_job_file(int fd, const std::string& id, const HttpRequest& rq) {
   const char* reason = "OK";
   auto rit = rq.headers.find("range");
   if (rit != rq.headers.end() && rit->second.rfind("bytes=", 0) == 0) {
-    std::string v = rit->second.substr(6);
-    size_t dash = v.find('-');
-    if (dash != std::string::npos) {
-      std::string a = v.substr(0, dash);
-      std::string b = v.substr(dash + 1);
-      if (a.empty() && !b.empty()) {
-        uint64_t suffix = strtoull(b.c_str(), nullptr, 10);
-        start = suffix >= size ? 0 : size - suffix;
-        end = size - 1;
-        have_range = true;
-      } else if (!a.empty()) {
-        start = strtoull(a.c_str(), nullptr, 10);
-        end = b.empty() ? size - 1 : strtoull(b.c_str(), nullptr, 10);
-        have_range = true;
+    if (size == 0) {
+      char cr[128];
+      snprintf(cr, sizeof(cr), "Content-Range: bytes */0\r\n");
+      reply_raw(fd, 416, "Range Not Satisfiable", "application/json", "{}", 2, cr);
+      close(file_fd);
+      return true;
+    }
+    std::string v = std::string(ipa::str::trim(rit->second.substr(6)));
+    if (v.find(',') == std::string::npos) {
+      size_t dash = v.find('-');
+      if (dash != std::string::npos) {
+        std::string a = v.substr(0, dash);
+        std::string b = v.substr(dash + 1);
+        if (a.empty() && !b.empty() && ipa::str::all_digits(b)) {
+          auto suffix = ipa::str::parse_u64(b);
+          if (suffix) {
+            start = *suffix >= size ? 0 : size - *suffix;
+            end = size - 1;
+            have_range = true;
+          }
+        } else if (!a.empty() && ipa::str::all_digits(a) &&
+                   (b.empty() || ipa::str::all_digits(b))) {
+          auto sa = ipa::str::parse_u64(a);
+          auto sb = b.empty() ? std::optional<uint64_t>(size - 1) : ipa::str::parse_u64(b);
+          if (sa && sb) {
+            start = *sa;
+            end = *sb;
+            have_range = true;
+          }
+        }
       }
     }
     if (have_range) {
@@ -875,8 +1222,6 @@ bool serve_job_file(int fd, const std::string& id, const HttpRequest& rq) {
       if (end >= size) end = size - 1;
       code = 206;
       reason = "Partial Content";
-    } else {
-      have_range = false;
     }
   }
   uint64_t length = have_range ? end - start + 1 : size;
@@ -913,6 +1258,64 @@ bool serve_job_file(int fd, const std::string& id, const HttpRequest& rq) {
     }
   }
   close(file_fd);
+  {
+    std::lock_guard<std::mutex> lk(g_jobs_mu);
+    auto it = g_jobs.find(id);
+    if (it != g_jobs.end()) it->second.last_access_ms = now_ms();
+  }
+  return true;
+}
+
+bool parse_sinf_payload(NSDictionary* body, std::vector<ipa::Bytes>* out, std::string* error) {
+  out->clear();
+  if (!body) return true;
+  NSMutableArray<NSString*>* encoded = [NSMutableArray array];
+  id sinfs_obj = body[@"sinfs"];
+  if (sinfs_obj && sinfs_obj != [NSNull null]) {
+    if (![sinfs_obj isKindOfClass:[NSArray class]]) {
+      if (error) *error = "sinfs must be an array of base64 strings";
+      return false;
+    }
+    for (id item in (NSArray*)sinfs_obj) {
+      if (![item isKindOfClass:[NSString class]] || [(NSString*)item length] == 0) {
+        if (error) *error = "sinfs entries must be non-empty base64 strings";
+        return false;
+      }
+      [encoded addObject:(NSString*)item];
+    }
+  } else {
+    id sinf_obj = body[@"sinf"];
+    if (sinf_obj && sinf_obj != [NSNull null]) {
+      if (![sinf_obj isKindOfClass:[NSString class]] || [(NSString*)sinf_obj length] == 0) {
+        if (error) *error = "sinf must be a non-empty base64 string";
+        return false;
+      }
+      [encoded addObject:(NSString*)sinf_obj];
+    }
+  }
+  if (encoded.count > kMaxSinfCount) {
+    if (error) *error = "too many sinf entries";
+    return false;
+  }
+  size_t total = 0;
+  for (NSString* b64 in encoded) {
+    NSData* raw = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+    if (!raw.length || raw.length > kMaxSingleSinfBytes) {
+      for (auto& s : *out) ipa::secure_zero(s);
+      out->clear();
+      if (error) *error = "invalid sinf base64 payload";
+      return false;
+    }
+    total += raw.length;
+    if (total > kMaxTotalSinfBytes) {
+      for (auto& s : *out) ipa::secure_zero(s);
+      out->clear();
+      if (error) *error = "total sinf payload too large";
+      return false;
+    }
+    const uint8_t* ptr = static_cast<const uint8_t*>(raw.bytes);
+    out->emplace_back(ptr, ptr + raw.length);
+  }
   return true;
 }
 
@@ -945,6 +1348,7 @@ void* handle_http_client(void* arg) {
       const bool is_octet = ct.rfind("application/octet-stream", 0) == 0;
       const bool allowed = rq.path == "/v1/fairplay/import" ? is_octet : is_json;
       if (!allowed) {
+        ipa::secure_zero(rq.body);
         reply_json(fd, 415, "Unsupported Media Type", @{@"ok": @NO,
             @"error": @"use application/octet-stream for import and application/json for other mutating requests"});
         close(fd);
@@ -960,40 +1364,65 @@ void* handle_http_client(void* arg) {
       handle_erase(fd);
     } else if (rq.method == "POST" && rq.path == "/v1/fairplay/asset") {
       NSDictionary* body = parse_json_body(rq.body);
+      ipa::secure_zero(rq.body);
       NSString* url = body && [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
+      NSURL* parsed_url = url.length ? [NSURL URLWithString:url] : nil;
+      std::vector<ipa::Bytes> sinfs;
+      std::string sinf_err;
       if (!url.length) {
         reply_json(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"url is required"});
+      } else if (!is_allowed_download_url(parsed_url, false)) {
+        reply_json(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"disallowed source URL"});
+      } else if (!parse_sinf_payload(body, &sinfs, &sinf_err)) {
+        reply_json(fd, 400, "Bad Request", @{@"ok": @NO,
+                                             @"error": [NSString stringWithUTF8String:sinf_err.c_str()]});
       } else if (!auth_info().available) {
+        for (auto& s : sinfs) ipa::secure_zero(s);
         reply_json(fd, 409, "Conflict", @{@"ok": @NO, @"error": @"no FairPlay authorization imported"});
       } else {
-        Job j;
-        j.id = ensure_token();
-        j.item_id = body[@"item_id"] ? parse_u64_obj(body[@"item_id"]) : 0;
-        j.bundle_id = [body[@"bundle_id"] isKindOfClass:[NSString class]]
-                           ? [body[@"bundle_id"] UTF8String]
-                           : "";
-        j.state = "running";
-        j.created_ms = j.updated_ms = j.last_access_ms = now_ms();
+        cleanup_jobs(false);
+        size_t running = 0;
         {
           std::lock_guard<std::mutex> lk(g_jobs_mu);
-          g_jobs[j.id] = j;
-        }
-        std::vector<std::pair<std::string, std::string>> headers;
-        id hdrs = body[@"headers"];
-        if ([hdrs isKindOfClass:[NSDictionary class]]) {
-          for (id key in (NSDictionary*)hdrs) {
-            id val = ((NSDictionary*)hdrs)[key];
-            if ([key isKindOfClass:[NSString class]] && [val isKindOfClass:[NSString class]])
-              headers.emplace_back([key UTF8String], [val UTF8String]);
+          for (const auto& kv : g_jobs) {
+            if (kv.second.state == "running") ++running;
           }
         }
-        std::thread(job_worker, j.id, std::string([url UTF8String]), headers, j.item_id,
-                    j.bundle_id).detach();
-        logf("QUEUE  id=%s item=%llu", j.id.c_str(),
-             static_cast<unsigned long long>(j.item_id));
-        reply_json(fd, 200, "OK", @{@"ok": @YES,
-                                     @"id": [NSString stringWithUTF8String:j.id.c_str()],
-                                     @"state": @"running"});
+        if (running >= kMaxRunningJobs) {
+          for (auto& s : sinfs) ipa::secure_zero(s);
+          reply_json(fd, 429, "Too Many Requests",
+                     @{@"ok": @NO, @"error": @"too many concurrent FairPlay jobs"});
+        } else {
+          Job j;
+          j.id = ensure_token();
+          j.item_id = body[@"item_id"] ? parse_u64_obj(body[@"item_id"]) : 0;
+          j.bundle_id = [body[@"bundle_id"] isKindOfClass:[NSString class]]
+                             ? [body[@"bundle_id"] UTF8String]
+                             : "";
+          j.state = "running";
+          j.created_ms = j.updated_ms = j.last_access_ms = now_ms();
+          {
+            std::lock_guard<std::mutex> lk(g_jobs_mu);
+            g_jobs[j.id] = j;
+          }
+          std::vector<std::pair<std::string, std::string>> headers;
+          id hdrs = body[@"headers"];
+          if ([hdrs isKindOfClass:[NSDictionary class]]) {
+            for (id key in (NSDictionary*)hdrs) {
+              id val = ((NSDictionary*)hdrs)[key];
+              if ([key isKindOfClass:[NSString class]] && [val isKindOfClass:[NSString class]])
+                headers.emplace_back([key UTF8String], [val UTF8String]);
+            }
+          }
+          size_t sinf_count = sinfs.size();
+          std::thread(job_worker, j.id, std::string([url UTF8String]), std::move(headers),
+                      std::move(sinfs), j.item_id, j.bundle_id).detach();
+          logf("QUEUE  id=%s item=%llu sinfs=%zu", j.id.c_str(),
+               static_cast<unsigned long long>(j.item_id), sinf_count);
+          reply_json(fd, 200, "OK", @{@"ok": @YES,
+                                       @"id": [NSString stringWithUTF8String:j.id.c_str()],
+                                       @"state": @"running"});
+        }
       }
     } else if (rq.method == "GET" && rq.path == "/v1/fairplay/asset/status") {
       std::string id = query_param(rq.query, "id");
@@ -1011,12 +1440,19 @@ void* handle_http_client(void* arg) {
       NSString* id = body && [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : nil;
       bool gone = false;
       std::string p;
+      std::string id_str;
       if (id.length) {
+        id_str = [id UTF8String];
         std::lock_guard<std::mutex> lk(g_jobs_mu);
-        auto it = g_jobs.find([id UTF8String]);
+        auto it = g_jobs.find(id_str);
         if (it != g_jobs.end()) { p = it->second.path; g_jobs.erase(it); gone = true; }
       }
       if (!p.empty()) unlink(p.c_str());
+      if (gone && !id_str.empty() && id_str.find('/') == std::string::npos) {
+        unlink(path_join(work_dir(), id_str + ".source.ipa").c_str());
+        unlink(path_join(work_dir(), id_str + ".patched.ipa").c_str());
+        unlink(path_join(work_dir(), id_str + ".ipa").c_str());
+      }
       reply_json(fd, 200, "OK", @{@"ok": @YES, @"removed": @(gone)});
     } else if (rq.method == "GET" || rq.method == "HEAD") {
       const std::string prefix = "/v1/fairplay/asset/";
@@ -1075,7 +1511,7 @@ void print_status() {
 
 void usage(const char* argv0) {
   fprintf(stderr,
-          "usage: %s [--port N] [--state-dir DIR] [--log]\n"
+          "usage: %s [--port N] [--state-dir DIR] [--log] [--allow-insecure-url]\n"
           "       %s [--state-dir DIR] import <file> [--replace]\n"
           "       %s [--state-dir DIR] status\n"
           "       %s [--state-dir DIR] erase\n"
@@ -1084,6 +1520,26 @@ void usage(const char* argv0) {
 }
 
 }  // namespace
+
+@implementation IDroidFairPlayDownloadDelegate
+
+- (void)URLSession:(NSURLSession*)session
+                          task:(NSURLSessionTask*)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+                    newRequest:(NSURLRequest*)request
+             completionHandler:(void (^)(NSURLRequest* _Nullable))completionHandler {
+  (void)session;
+  (void)task;
+  (void)response;
+  if (request.URL && is_allowed_download_url(request.URL, true)) {
+    completionHandler(request);
+  } else {
+    self.blockedRedirect = YES;
+    completionHandler(nil);
+  }
+}
+
+@end
 
 int main(int argc, char** argv) {
   @autoreleasepool {
@@ -1102,6 +1558,8 @@ int main(int argc, char** argv) {
         report = argv[++i];
       } else if (strcmp(argv[i], "--log") == 0) {
         g_log_stderr = true;
+      } else if (strcmp(argv[i], "--allow-insecure-url") == 0) {
+        g_allow_insecure_url = true;
       } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
         usage(argv[0]);
         return 0;
@@ -1109,21 +1567,35 @@ int main(int argc, char** argv) {
         pos.push_back(argv[i]);
       }
     }
-    g_log_stderr = g_log_stderr || pos.size() > 0;
-    log_open();
-    logf("START  idroid-fairplayd v%s pid=%d state=%s port=%u", IDROID_PKG_VERSION, getpid(),
-         g_state_dir.c_str(), g_port);
-    if (!prepare_fairplay_dirs()) {
-      logf("FATAL  cannot prepare %s", fairplay_dir().c_str());
-      log_close();
-      return 1;
+
+    // Keep CLI `status` strictly read-only so invoking it never touches a running daemon's work/.
+    if (!pos.empty() && pos[0] == "status") {
+      print_status();
+      return 0;
     }
-    size_t stale = clear_work_files();
-    if (stale) logf("CLEAN  removed %zu stale work file(s)", stale);
+
+    g_log_stderr = g_log_stderr || !pos.empty();
+    log_open();
 
     if (pos.empty()) {
+      struct sigaction sa{};
+      sa.sa_handler = handle_signal;
+      sigemptyset(&sa.sa_mask);
+      sigaction(SIGTERM, &sa, nullptr);
+      sigaction(SIGINT, &sa, nullptr);
+
+      logf("START  idroid-fairplayd v%s pid=%d state=%s port=%u%s", IDROID_PKG_VERSION, getpid(),
+           g_state_dir.c_str(), g_port, g_allow_insecure_url ? " allow_insecure_url=1" : "");
+      if (!prepare_fairplay_dirs()) {
+        logf("FATAL  cannot prepare %s", fairplay_dir().c_str());
+        log_close();
+        return 1;
+      }
+      size_t stale = clear_work_files();
+      if (stale) logf("CLEAN  removed %zu stale work file(s)", stale);
+
       int srv = socket(AF_INET, SOCK_STREAM, 0);
-      if (srv < 0) { logf("FATAL  socket errno=%d", errno); return 1; }
+      if (srv < 0) { logf("FATAL  socket errno=%d", errno); log_close(); return 1; }
       int one = 1;
       setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
       struct sockaddr_in sin{};
@@ -1134,6 +1606,7 @@ int main(int argc, char** argv) {
           listen(srv, 32) != 0) {
         logf("FATAL  bind/listen 127.0.0.1:%u errno=%d", g_port, errno);
         close(srv);
+        log_close();
         return 1;
       }
       logf("READY  listening on http://127.0.0.1:%u", g_port);
@@ -1141,6 +1614,7 @@ int main(int argc, char** argv) {
         for (;;) {
           if (g_stop.load()) return;
           usleep(30000000);
+          if (g_stop.load()) return;
           cleanup_jobs(false);
         }
       }).detach();
@@ -1160,8 +1634,6 @@ int main(int argc, char** argv) {
         }
       }
       close(srv);
-    } else if (pos[0] == "status") {
-      print_status();
     } else if (pos[0] == "import") {
       if (pos.size() < 2) { usage(argv[0]); log_close(); return 2; }
       std::vector<uint8_t> bytes;
@@ -1171,18 +1643,19 @@ int main(int argc, char** argv) {
         return 1;
       }
       std::string err;
+      const size_t nbytes = bytes.size();
       bool ok;
-      if (bytes.size() == 16) ok = import_credential_bytes(bytes, &err);
+      if (nbytes == 16) ok = import_credential_bytes(bytes, &err);
       else ok = import_authorization_bytes(bytes, replace, &err);
-      memset(bytes.data(), 0, bytes.size());
+      ipa::secure_zero(bytes);
       if (!ok) {
         fprintf(stderr, "import failed: %s\n", err.c_str());
-        logf("IMPORT failed bytes=%zu", bytes.size());
+        logf("IMPORT failed bytes=%zu", nbytes);
         log_close();
         return 1;
       }
-      printf("imported %s\n", bytes.size() == 16 ? "iphone credential" : "authorization");
-      logf("IMPORT ok bytes=%zu", bytes.size());
+      printf("imported %s\n", nbytes == 16 ? "iphone credential" : "authorization");
+      logf("IMPORT ok bytes=%zu", nbytes);
     } else if (pos[0] == "erase") {
       size_t removed = erase_authorization();
       {

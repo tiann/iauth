@@ -43,6 +43,8 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
 @property (nonatomic, strong) UIButton *eraseButton;
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) BOOL available;
+@property (nonatomic, assign) BOOL pendingPresentPicker;
+@property (nonatomic, strong) NSURL *pendingImportURL;
 - (void)presentFilePicker;
 - (void)importFileAtURL:(NSURL *)url;
 @end
@@ -169,6 +171,26 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
   [self refreshStatus];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  [self runPendingActionIfReady];
+}
+
+- (void)runPendingActionIfReady {
+  if (self.busy || self.presentedViewController || !self.viewIfLoaded.window) return;
+  if (self.pendingImportURL) {
+    NSURL *url = self.pendingImportURL;
+    self.pendingImportURL = nil;
+    self.pendingPresentPicker = NO;
+    [self importFileAtURL:url];
+    return;
+  }
+  if (self.pendingPresentPicker) {
+    self.pendingPresentPicker = NO;
+    [self presentFilePicker];
+  }
+}
+
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
   (void)notification;
   if (!self.busy) [self refreshStatus];
@@ -236,6 +258,7 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
                 NSString *reason = error.localizedDescription ?: @"请确认已安装并重启 iDroid。";
                 self.detailLabel.text = [reason stringByAppendingString:@"\n若刚安装本包，请先重启 iDroid。"];
                 [self updateControls];
+                [self runPendingActionIfReady];
                 return;
               }
               BOOL authorization = [json[@"authorization"] boolValue];
@@ -253,6 +276,7 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
               }
               self.detailLabel.text = [parts componentsJoinedByString:@"\n"];
               [self updateControls];
+              [self runPendingActionIfReady];
             }];
 }
 
@@ -261,7 +285,10 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
 }
 
 - (void)presentFilePicker {
-  if (self.busy || self.presentedViewController) return;
+  if (self.busy || self.presentedViewController || !self.viewIfLoaded.window) {
+    self.pendingPresentPicker = YES;
+    return;
+  }
   UIDocumentPickerViewController *picker =
       [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
   picker.delegate = self;
@@ -276,19 +303,35 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
   if (url) [self importFileAtURL:url];
 }
 
+- (void)cleanupTempCopyIfOwned:(NSURL *)url {
+  if (!url.isFileURL) return;
+  NSString *tmpRoot = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+                           .URLByStandardizingPath.path stringByAppendingString:@"/"];
+  NSString *filePath = url.URLByStandardizingPath.path;
+  if (tmpRoot.length > 1 && [filePath hasPrefix:tmpRoot]) {
+    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+  }
+}
+
 - (void)importFileAtURL:(NSURL *)url {
   if (!url) return;
+  if (self.busy) {
+    self.pendingImportURL = url;
+    return;
+  }
   BOOL scoped = [url startAccessingSecurityScopedResource];
   NSNumber *size = nil;
   (void)[url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
   if (size && size.unsignedLongLongValue > kIDroidMaxImportBytes) {
     if (scoped) [url stopAccessingSecurityScopedResource];
+    [self cleanupTempCopyIfOwned:url];
     [self alertTitle:@"文件太大" message:@"授权文件不能超过 16 MB。"];
     return;
   }
   NSError *readError = nil;
-  NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readError];
+  NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readError];
   if (scoped) [url stopAccessingSecurityScopedResource];
+  [self cleanupTempCopyIfOwned:url];
   if (!data.length) {
     [self alertTitle:@"无法读取文件" message:readError.localizedDescription ?: @"请选择一个可读的授权文件。"];
     return;
@@ -439,11 +482,14 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
 - (void)handleURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
   for (UIOpenURLContext *context in URLContexts) {
     NSURL *url = context.URL;
-    if ([url.scheme isEqualToString:@"idroidappleauth"]) {
+    if ([url.scheme.lowercaseString isEqualToString:@"idroidappleauth"]) {
       [self.controller presentFilePicker];
       break;
     }
-    if (url.isFileURL) [self.controller importFileAtURL:url];
+    if (url.isFileURL) {
+      [self.controller importFileAtURL:url];
+      break;
+    }
   }
 }
 
