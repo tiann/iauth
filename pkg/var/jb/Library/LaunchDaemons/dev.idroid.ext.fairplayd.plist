@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.idroid.ext.fairplayd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/var/jb/usr/libexec/idroid-fairplayd</string>
+		<string>--port</string>
+		<string>6968</string>
+		<string>--state-dir</string>
+		<string>/var/jb/var/db/idroid-auth</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/var/jb/tmp/fairplayd-stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/jb/tmp/fairplayd-stderr.log</string>
+</dict>
+</plist>

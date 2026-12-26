@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Cross-compile MbedTLS 3.6.2 (arm64e), apple-auth v0.1.3 (arm64e),
-# Unicorn 2.1.1 ARM64 (arm64 non-PAC strict W^X), and iOSStore NAC subset (arm64) for iOS.
+# Unicorn 2.1.1 ARM64 (arm64 non-PAC strict W^X), and iOSStore NAC + FairPlay
+# subsets (arm64) for iOS.
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -354,5 +355,38 @@ if [ ! -f "$BUILD/lib/libipa_nac_ios.a" ]; then
   "$AR" rcs "$BUILD/lib/libipa_nac_ios.a" $IPA_OBJS
   lipo -info "$BUILD/lib/libipa_nac_ios.a"
   echo "Built libipa_nac_ios.a"
+fi
+
+# 6. Build iOSStore FairPlay offline-decrypt subset (fairplay/* + core/plist, pure arm64)
+if [ ! -f "$BUILD/lib/libipa_fairplay_ios.a" ]; then
+  echo "==> Building iOSStore FairPlay decrypt subset (arm64 iOS)..."
+  IPA_CPP="$DEPS/iOSStore/app/src/main/cpp"
+  mkdir -p "$BUILD/obj/ipa_fairplay"
+  IPA_FP_CXXFLAGS="-target arm64-apple-ios${IOS_MIN_VER} -isysroot $SDK -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I$IPA_CPP -isystem $BUILD/include"
+  IPA_FP_SRCS="$(cd "$IPA_CPP" && find fairplay -name '*.cpp' | sort)"
+  IPA_FP_SRCS="$IPA_FP_SRCS core/plist.cpp"
+
+  IPA_FP_OBJS=""
+  FPLIST="$BUILD/ipa_fairplay.list"
+  : > "$FPLIST"
+  for rel in $IPA_FP_SRCS; do
+    flat="$(echo "$rel" | tr '/' '_')"
+    obj="$BUILD/obj/ipa_fairplay/${flat%.cpp}.o"
+    IPA_FP_OBJS="$IPA_FP_OBJS $obj"
+    if [ ! -f "$obj" ]; then
+      printf '%s\n' "$IPA_CPP/$rel|$obj" >> "$FPLIST"
+    fi
+  done
+  if [ -s "$FPLIST" ]; then
+    xargs -P "$JOBS" -I{} sh -c '
+      src="${1%|*}"; obj="${1#*|}"
+      '"$CXX"' '"$IPA_FP_CXXFLAGS"' -c "$src" -o "$obj"
+    ' _ {} < "$FPLIST"
+  fi
+
+  rm -f "$BUILD/lib/libipa_fairplay_ios.a"
+  "$AR" rcs "$BUILD/lib/libipa_fairplay_ios.a" $IPA_FP_OBJS
+  lipo -info "$BUILD/lib/libipa_fairplay_ios.a"
+  echo "Built libipa_fairplay_ios.a"
 fi
 ls -lh "$BUILD/lib/"

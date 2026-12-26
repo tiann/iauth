@@ -13,7 +13,7 @@ Third-party sources are fetched and verified automatically by `./fetch_deps.sh` 
 | Dependency | Pinned Ref / Verification | License | Notes |
 | --- | --- | --- | --- |
 | `apple-auth/apple-auth` | `v0.1.3` (`98c862f7bebc...`) | MIT | Patched with `patches/apple-auth-per-dsid.patch` for per-DSID Store V1 (`X-Apple-MD`). |
-| `WindySha/iOSStore` | `9883225cbacb...` | MIT | `core`/`emu`/`assets`/`sap` subset used by `idroid-nacd`. |
+| `WindySha/iOSStore` | `9883225cbacb...` | MIT | `core`/`emu`/`assets`/`sap` subset used by `idroid-nacd`; `fairplay`/`current` offline-decrypt subset used by `idroid-fairplayd`. |
 | `unicorn-engine/unicorn` | `v2.1.1` (`d568885d64c8...`) | GPL-2.0-or-later | Built for `aarch64` target only. |
 | `Mbed-TLS/mbedtls` | `3.6.2` (SHA-256 verified) | Apache-2.0 | Crypto + X.509 static libraries. |
 
@@ -27,6 +27,7 @@ Third-party sources are fetched and verified automatically by `./fetch_deps.sh` 
 - **Pure `arm64` non-PAC** (`-target arm64-apple-ios27.0`):
   - `libunicorn_arm64.a`: Patched in a temporary build directory to disable `USE_MAP_JIT`, shrink `DEFAULT_CODE_GEN_BUFFER_SIZE_1` to `32 MiB`, allocate `PROT_READ | PROT_WRITE`, and toggle `mprotect(RW <-> RX)` for strict W^X on iOS `arm64`. Verified with `lipo -info` to ensure no `arm64e` slice.
   - `libipa_nac_ios.a`: Compiled from the `iOSStore` `core`, `emu`, `assets`, and `sap` sources.
+  - `libipa_fairplay_ios.a`: Compiled from the `iOSStore` `fairplay/*` (including `current/*`) and `core/plist.cpp` sources. It links with the `libipa_nac_ios.a` core objects in `idroid-fairplayd`; its host test suite is iOSStore's `tests/fairplay` (public vectors + synthetic encrypted IPA).
 
 To force a clean rebuild of cached dependencies, remove `build/deps/`.
 
@@ -42,6 +43,8 @@ What `./build.sh` does:
 3. Compiles and ad-hoc signs (`codesign -f -s -`):
    - `idroid-anisetted`, `TweakInject.dylib`, `AuthCompat.dylib`, `idroid-auth-selftest` (with `selftest.entitlements`) as `arm64e`
    - `idroid-nacd` as pure `arm64` non-PAC
+   - `idroid-fairplayd` as pure `arm64` non-PAC (no JIT; offline FairPlay decrypt)
+   - `AppleAuthImporter.app` as `arm64e` UIKit, installed at `/var/jb/Applications/`
 4. Copies static plists from `pkg/var/` and validates them with `plutil -lint`.
 5. Packs `out/dev.idroid.ext.appleauth_<Version>_iphoneos-arm64.deb`.
 

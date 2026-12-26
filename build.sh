@@ -59,6 +59,19 @@ xcrun -sdk iphoneos clang++ \
   -o "$STAGE/var/jb/usr/libexec/idroid-nacd"
 codesign -f -s - "$STAGE/var/jb/usr/libexec/idroid-nacd"
 
+echo "==> Compiling idroid-fairplayd (v$VERSION, arm64 non-PAC ios$IOS_MIN_VER for offline FairPlay)..."
+xcrun -sdk iphoneos clang++ \
+  -target "arm64-apple-ios${IOS_MIN_VER}" -isysroot "$SDK" \
+  -std=c++20 -O2 -fobjc-arc -Wall -Wextra \
+  -DIDROID_PKG_VERSION="\"$VERSION\"" \
+  -I"$DIR/deps/iOSStore/app/src/main/cpp" \
+  -framework Foundation -lz -lpthread \
+  "$DIR/src/idroid_fairplayd.mm" \
+  "$DIR/build/deps/lib/libipa_fairplay_ios.a" \
+  "$DIR/build/deps/lib/libipa_nac_ios.a" \
+  -o "$STAGE/var/jb/usr/libexec/idroid-fairplayd"
+codesign -f -s - "$STAGE/var/jb/usr/libexec/idroid-fairplayd"
+
 echo "==> Compiling TweakInject.dylib..."
 xcrun -sdk iphoneos clang++ \
   -arch arm64e -miphoneos-version-min="$IOS_MIN_VER" -isysroot "$SDK" \
@@ -91,12 +104,27 @@ codesign -f -s - --entitlements "$DIR/selftest.entitlements" "$STAGE/var/jb/usr/
 
 # Copy LaunchDaemon + TweakInject filter plist
 cp -R "$DIR/pkg/var" "$STAGE/"
+
+echo "==> Compiling AppleAuthImporter.app (v$VERSION, arm64e UIKit)..."
+APP="$STAGE/var/jb/Applications/AppleAuthImporter.app"
+xcrun -sdk iphoneos clang \
+  -arch arm64e -miphoneos-version-min="$IOS_MIN_VER" -isysroot "$SDK" \
+  -fobjc-arc -O2 -Wall -Wextra \
+  -framework UIKit -framework Foundation -framework UniformTypeIdentifiers \
+  "$DIR/src/idroid_importer.m" \
+  -o "$APP/AppleAuthImporter"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Info.plist"
+plutil -replace CFBundleVersion -string "$VERSION" "$APP/Info.plist"
+chmod 0755 "$APP/AppleAuthImporter"
+find "$APP" -type f -name '*.png' -exec chmod 0644 {} +
+codesign -f -s - "$APP"
 find "$STAGE" -type d -exec chmod 0755 {} +
 find "$STAGE/var/jb/Library" -type f -exec chmod 0644 {} +
 chmod 0644 "$STAGE/var/jb/usr/lib/TweakInject/AuthCompat.plist"
 chmod 0755 \
   "$STAGE/var/jb/usr/libexec/idroid-anisetted" \
   "$STAGE/var/jb/usr/libexec/idroid-nacd" \
+  "$STAGE/var/jb/usr/libexec/idroid-fairplayd" \
   "$STAGE/var/jb/usr/libexec/idroid-auth-selftest" \
   "$STAGE/var/jb/usr/lib/TweakInject.dylib" \
   "$STAGE/var/jb/usr/lib/TweakInject/AuthCompat.dylib"
@@ -104,7 +132,9 @@ chmod 0755 \
 plutil -lint \
   "$STAGE/var/jb/Library/LaunchDaemons/dev.idroid.ext.anisetted.plist" \
   "$STAGE/var/jb/Library/LaunchDaemons/dev.idroid.ext.nacd.plist" \
-  "$STAGE/var/jb/usr/lib/TweakInject/AuthCompat.plist"
+  "$STAGE/var/jb/Library/LaunchDaemons/dev.idroid.ext.fairplayd.plist" \
+  "$STAGE/var/jb/usr/lib/TweakInject/AuthCompat.plist" \
+  "$APP/Info.plist"
 
 cp "$DIR/DEBIAN/control" "$CTRL/control"
 chmod 0644 "$CTRL/control"

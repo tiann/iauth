@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Self-test probe run inside booted iOS to verify:
 // 1. idroid-anisetted live GSA Anisette & SAP-200 Mescal signing on 127.0.0.1:6969
+//    and idroid-fairplayd status on 127.0.0.1:6968
 // 2. AKAnisetteProvisioningController end-to-end through akd without -43004/-8004
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -50,6 +51,7 @@ int main(void) {
     sync_get(fp, @"http://127.0.0.1:6969/v1/anisette");
     sync_get(fp, @"http://127.0.0.1:6969/store");
     sync_get(fp, @"http://127.0.0.1:6969/v1/kbsync?dsid=123456789");
+    sync_get(fp, @"http://127.0.0.1:6968/v1/fairplay/status");
     sync_post_sap(fp);
 
     void *h = dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_NOW);

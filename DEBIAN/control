@@ -1,6 +1,6 @@
 Package: dev.idroid.ext.appleauth
 Name: iDroid Apple Auth
-Version: 0.4.5
+Version: 0.6.0
 Architecture: iphoneos-arm64
 Maintainer: weishu <twsxtd@gmail.com>
 Author: weishu
@@ -10,5 +10,7 @@ SileoDepiction: https://iauth.cc/depiction/dev.idroid.ext.appleauth.json
 Description: Standalone Apple Account, iCloud & App Store compatibility for iDroid.
  Provides local Anisette/KBSYNC/SAP-200 daemon (idroid-anisetted), on-device
  Absinthe/NAC daemon (idroid-nacd using Unicorn ARM64 + on-demand macOS 27
- AppleAccount extraction, zero Apple binaries bundled), and AuthKit/iCloud/
+ AppleAccount extraction, zero Apple binaries bundled), offline FairPlay IPA
+ decryption (idroid-fairplayd, opt-in with a user-imported .fpauth or iPhone
+ credential), Apple Auth authorization importer app, and AuthKit/iCloud/
  Keychain/CDP/AMS compatibility hooks for iDroid.

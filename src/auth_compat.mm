@@ -56,6 +56,7 @@ namespace {
 
 constexpr uint16_t kDaemonPort = 6969;
 constexpr uint16_t kNacRelayPort = 19836;
+constexpr uint16_t kFairplayPort = 6968;
 constexpr const char* kLogPath = "/var/jb/tmp/auth-compat.log";
 constexpr const char* kLogBackupPath = "/var/jb/tmp/auth-compat.log.1";
 constexpr off_t kLogMaxBytes = 512 * 1024;
@@ -3831,6 +3832,139 @@ static NSData* dd_load_sinf(uint64_t itemId, NSString* bid) {
   return nil;
 }
 
+
+// Offline FairPlay daemon (127.0.0.1:6968).  It only applies when the user has imported
+// an authorization: its status says available=no without one, so the old install path is
+// left exactly as it was for every other device.
+static bool dd_fairplay_available(void) {
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (!local_http_port(kFairplayPort, "GET", "/v1/fairplay/status", nullptr, nullptr, 0, &st, resp) ||
+      st != 200 || resp.empty())
+    return false;
+  NSData* d = [NSData dataWithBytes:resp.data() length:resp.size()];
+  id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  return [obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"available"] boolValue];
+}
+
+// Ask the daemon to fetch and decrypt the source IPA.  It returns when the file is ready
+// to be served (or failed); appstored then downloads that local file itself.
+static bool dd_fairplay_prepare_asset(NSString* sourceURL, uint64_t itemId, NSString* bid,
+                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
+                                      bool* outPlaintextVerified, bool* outPassthrough) {
+  if (!sourceURL.length) return false;
+  NSDictionary* req = @{
+    @"url": sourceURL,
+    @"item_id": [NSString stringWithFormat:@"%llu", static_cast<unsigned long long>(itemId)],
+    @"bundle_id": bid ?: @"",
+  };
+  NSData* body = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (!body.length ||
+      !local_http_port(kFairplayPort, "POST", "/v1/fairplay/asset", "application/json",
+                       body.bytes, body.length, &st, resp) ||
+      st != 200 || resp.empty()) {
+    logf("FairPlay asset queue failed item=%llu status=%d", static_cast<unsigned long long>(itemId), st);
+    return false;
+  }
+  NSData* d = [NSData dataWithBytes:resp.data() length:resp.size()];
+  id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  NSString* assetId = [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)obj)[@"id"] : nil;
+  if (![assetId isKindOfClass:[NSString class]] || assetId.length == 0) {
+    logf("FairPlay asset queue invalid response item=%llu", static_cast<unsigned long long>(itemId));
+    return false;
+  }
+  NSString* statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
+  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  for (;;) {
+    if (monotonic_ms() >= deadline) {
+      logf("FairPlay asset timeout item=%llu id=%s", static_cast<unsigned long long>(itemId),
+           assetId.UTF8String ?: "?");
+      return false;
+    }
+    int sst = 0;
+    std::vector<uint8_t> sr;
+    if (!local_http_port(kFairplayPort, "GET", statusPath.UTF8String, nullptr, nullptr, 0, &sst, sr) ||
+        sst != 200 || sr.empty()) {
+      logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
+      return false;
+    }
+    NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
+    id so = [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil];
+    if (![so isKindOfClass:[NSDictionary class]]) return false;
+    NSDictionary* dict = (NSDictionary*)so;
+    NSString* state = [dict[@"state"] isKindOfClass:[NSString class]] ? dict[@"state"] : nil;
+    if ([state isEqualToString:@"ready"]) {
+      if (outURL) *outURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/asset/%@",
+                                                        kFairplayPort, assetId];
+      if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
+      if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
+      if (outPassthrough) *outPassthrough = [dict[@"passthrough"] boolValue];
+      return true;
+    }
+    if ([state isEqualToString:@"failed"]) {
+      NSString* err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
+      logf("FairPlay asset failed item=%llu error=%s", static_cast<unsigned long long>(itemId),
+           err.UTF8String ?: "?");
+      return false;
+    }
+    usleep(200000);
+  }
+}
+
+// Rewrite the package's download properties to a new URL.  With no chunk hashes the
+// daemon-served file gets the same "no hash_array" shape the existing Configurator path
+// already uses; the original hashes cannot describe the new (decrypted) bytes.
+static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64_t fileSize,
+                                     uint64_t uncompressedSize, NSArray* chunkHashes, uint32_t chunkSize,
+                                     NSData* sinf, uint64_t itemId, NSString* bid) {
+  NSURL* newURL = urlStr.length ? [NSURL URLWithString:urlStr] : nil;
+  if (!newURL || ![pprops isKindOfClass:[NSDictionary class]]) return NO;
+  NSMutableDictionary* mut = [pprops isKindOfClass:[NSMutableDictionary class]]
+      ? (NSMutableDictionary*)pprops : [(NSDictionary*)pprops mutableCopy];
+  uint64_t oldDisk = parse_u64_obj(mut[@"disk_usage"]);
+  uint64_t need = 0;
+  if (fileSize > 0) {
+    uint64_t est = fileSize + (fileSize / 2ULL);
+    need = (uncompressedSize > est) ? uncompressedSize : est;
+  }
+  uint64_t newDisk = (need > oldDisk) ? need : oldDisk;
+
+  mut[@"package_url"] = newURL;
+  [mut removeObjectForKey:@"dp_info"];
+  [mut removeObjectForKey:@"clear_hash_array"];
+  [mut removeObjectForKey:@"data_promise_id"];
+  [mut removeObjectForKey:@"variant_id"];
+  [mut removeObjectForKey:@"bytes_offset"];
+  [mut removeObjectForKey:@"bytes_remaining"];
+  [mut removeObjectForKey:@"delta_algorithm"];
+  mut[@"compression"] = @0;
+  mut[@"streaming_zip"] = @0;
+  if (fileSize > 0) mut[@"bytes_total"] = @(fileSize);
+  else [mut removeObjectForKey:@"bytes_total"];
+  if (newDisk > 0) mut[@"disk_usage"] = @(newDisk);
+  if (chunkHashes.count > 0 && chunkSize > 0) {
+    mut[@"hash_array"] = chunkHashes;
+    mut[@"hash_size"] = @(chunkSize);
+    mut[@"hash_type"] = @1;
+  } else {
+    [mut removeObjectForKey:@"hash_array"];
+    [mut removeObjectForKey:@"hash_size"];
+    [mut removeObjectForKey:@"hash_type"];
+  }
+  if (sinf.length > 0) {
+    mut[@"sinf"] = sinf;
+    dd_cache_sinf(itemId, bid, sinf);
+  }
+  if (mut != pprops) {
+    Ivar iv = class_getInstanceVariable(object_getClass(pkg), "_propertyValues");
+    if (!iv) iv = class_getInstanceVariable(class_getSuperclass(object_getClass(pkg)), "_propertyValues");
+    if (iv) object_setIvar(pkg, iv, mut);
+  }
+  return YES;
+}
+
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
 static void hook_app_dl_main(id self, SEL _cmd, id handler) {
@@ -3878,56 +4012,55 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
            bid.UTF8String ?: "nil", dpLen, sinfLen,
            static_cast<unsigned long long>(bytesTotal), streamZip, pkgHost.UTF8String ?: "none");
 
-      if (dpLen > 0 && itemId > 0 && [pprops isKindOfClass:[NSDictionary class]]) {
+      if (itemId > 0 && [pprops isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* pdict = (NSDictionary*)pprops;
         PlaintextAsset asset;
-        if (dd_fetch_plaintext_ipa(itemId, evid, dsid, sf, asset) && asset.url.length > 0) {
-          NSURL* newURL = [NSURL URLWithString:asset.url];
-          if (newURL) {
-            NSMutableDictionary* mut = [pprops isKindOfClass:[NSMutableDictionary class]]
-                ? (NSMutableDictionary*)pprops : [(NSDictionary*)pprops mutableCopy];
-            uint64_t oldDisk = parse_u64_obj(mut[@"disk_usage"]);
-            uint64_t est = asset.fileSize + (asset.fileSize / 2ULL);
-            uint64_t need = (asset.uncompressedSize > est) ? asset.uncompressedSize : est;
-            uint64_t newDisk = (need > oldDisk) ? need : oldDisk;
+        bool haveAsset = false;
+        if (dpLen > 0) {
+          haveAsset = dd_fetch_plaintext_ipa(itemId, evid, dsid, sf, asset) && asset.url.length > 0;
+        } else {
+          id pu = pdict[@"package_url"];
+          NSString* us = nil;
+          if ([pu isKindOfClass:[NSURL class]]) us = [(NSURL*)pu absoluteString];
+          else if ([pu isKindOfClass:[NSString class]]) us = (NSString*)pu;
+          if (us.length > 0) {
+            asset.url = us;
+            asset.fileSize = bytesTotal;
+            if ([pdict[@"sinf"] isKindOfClass:[NSData class]]) asset.sinf = (NSData*)pdict[@"sinf"];
+            asset.uncompressedSize = parse_u64_obj(pdict[@"uncompressedSize"] ?: pdict[@"uncompressed_size"]);
+            asset.src = "StoreURL";
+            haveAsset = true;
+          }
+        }
 
-            mut[@"package_url"] = newURL;
-            [mut removeObjectForKey:@"dp_info"];
-            [mut removeObjectForKey:@"clear_hash_array"];
-            [mut removeObjectForKey:@"data_promise_id"];
-            [mut removeObjectForKey:@"variant_id"];
-            [mut removeObjectForKey:@"bytes_offset"];
-            [mut removeObjectForKey:@"bytes_remaining"];
-            [mut removeObjectForKey:@"delta_algorithm"];
-            mut[@"compression"] = @0;
-            mut[@"streaming_zip"] = @0;
-            if (asset.fileSize > 0) mut[@"bytes_total"] = @(asset.fileSize);
-            else [mut removeObjectForKey:@"bytes_total"];
-            if (newDisk > 0) mut[@"disk_usage"] = @(newDisk);
-            if (asset.chunkHashes.count > 0 && asset.chunkSize > 0) {
-              mut[@"hash_array"] = asset.chunkHashes;
-              mut[@"hash_size"] = @(asset.chunkSize);
-              mut[@"hash_type"] = @1;
-            } else {
-              [mut removeObjectForKey:@"hash_array"];
-              [mut removeObjectForKey:@"hash_size"];
-              [mut removeObjectForKey:@"hash_type"];
+        bool fairplayDone = false;
+        if (haveAsset && dd_fairplay_available()) {
+          NSString* localURL = nil;
+          uint64_t newSize = 0;
+          bool verified = false, passthrough = false;
+          if (dd_fairplay_prepare_asset(asset.url, itemId, bid, &localURL, &newSize, &verified, &passthrough)) {
+            if (dd_rewrite_package_asset(pkg, pprops, localURL, newSize, asset.uncompressedSize,
+                                         nil, 0, asset.sinf, itemId, bid)) {
+              fairplayDone = true;
+              logf("FairPlay asset OK item=%llu bytes=%llu verified=%d passthrough=%d",
+                   static_cast<unsigned long long>(itemId),
+                   static_cast<unsigned long long>(newSize), verified ? 1 : 0, passthrough ? 1 : 0);
             }
-            if (asset.sinf.length > 0) {
-              mut[@"sinf"] = asset.sinf;
-              dd_cache_sinf(itemId, bid, asset.sinf);
-            }
-            if (mut != pprops) {
-              Ivar iv = class_getInstanceVariable(object_getClass(pkg), "_propertyValues");
-              if (!iv) iv = class_getInstanceVariable(class_getSuperclass(object_getClass(pkg)), "_propertyValues");
-              if (iv) object_setIvar(pkg, iv, mut);
-            }
-            logf("PlaintextIPA rewrite OK src=%s item=%llu bytes=%llu disk=%llu chunks=%lu sinf=%lu host=%s",
+          } else {
+            logf("FairPlay asset unavailable item=%llu; keeping the original download path",
+                 static_cast<unsigned long long>(itemId));
+          }
+        }
+
+        if (!fairplayDone && dpLen > 0 && haveAsset) {
+          if (dd_rewrite_package_asset(pkg, pprops, asset.url, asset.fileSize, asset.uncompressedSize,
+                                       asset.chunkHashes, asset.chunkSize, asset.sinf, itemId, bid)) {
+            logf("PlaintextIPA rewrite OK src=%s item=%llu bytes=%llu chunks=%lu sinf=%lu host=%s",
                  asset.src, static_cast<unsigned long long>(itemId),
                  static_cast<unsigned long long>(asset.fileSize),
-                 static_cast<unsigned long long>(newDisk),
                  static_cast<unsigned long>(asset.chunkHashes.count),
                  static_cast<unsigned long>(asset.sinf.length),
-                 newURL.host.UTF8String ?: "none");
+                 [NSURL URLWithString:asset.url].host.UTF8String ?: "none");
           }
         }
       }

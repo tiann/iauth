@@ -1,6 +1,6 @@
 # Local Daemon HTTP APIs, Runtime State & Diagnostics
 
-`AuthCompat.dylib` talks to both local daemons over plain POSIX sockets so `NSURLSession` hooks never re-enter.
+`AuthCompat.dylib` talks to the local daemons (`idroid-anisetted`, `idroid-nacd`, `idroid-fairplayd`) over plain POSIX sockets so `NSURLSession` hooks never re-enter.
 
 ## `idroid-anisetted` HTTP API (`127.0.0.1:6969`)
 
@@ -32,6 +32,40 @@ CLI flags supported by `idroid-nacd`:
 - `--fetch-only`: Pre-fetch and verify `AppleAccount_26A434` without starting the HTTP server (logs to stderr).
 - `--test-once`: Run a one-shot NAC session/sign self-test and exit (logs to stderr).
 
+## `idroid-fairplayd` HTTP API (`127.0.0.1:6968`)
+
+Offline FairPlay decryption for App Store IPAs. The daemon does nothing until the user imports an authorization:
+a `.fpauth` exported from an Apple Silicon Mac (same Apple ID, with at least one iPhone/iPad app installed), or
+a 16-byte iPhone credential from ipadecrypt. Neither is part of the package. The passwordless local API is for
+the package's own `AuthCompat` hook; do not expose it beyond loopback.
+
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /health`, `GET /v1/fairplay/status` | `{ok, available, authorization, authorization_file, credentials}`. `available` is true when a valid `.fpauth` or at least one credential has been saved. |
+| `POST /v1/fairplay/import` (`?replace=1` to overwrite an existing authorization) | Raw request body. Exactly 16 bytes imports an iPhone credential; anything else must be an `IPATFPA1` authorization. Validates before replacing anything and never returns key material. |
+| `POST /v1/fairplay/erase` | Removes the authorization/credentials, all cached decrypted IPAs and in-memory jobs. |
+| `POST /v1/fairplay/asset` | JSON `{url, item_id?, bundle_id?, headers?}`. Starts a background download of the source IPA, offline-decrypts it to a private file and returns `{ok, id, state:"running"}`. Returns 409 when no authorization is imported. |
+| `GET /v1/fairplay/asset/status?id=<id>` | `state` is `running`, `ready` or `failed`; ready jobs include `bytes`, `sha256`, `encrypted_images`, `decrypted_pages`, `plaintext_verified`, `passthrough`, `url`, `item_id`, `bundle_id`. An IPA with no encrypted Mach-O images is a `passthrough` ready job. |
+| `GET`/`HEAD` `/v1/fairplay/asset/<id>` | Serves the decrypted IPA (or untouched passthrough download), with byte `Range` support (200/206/416). |
+| `POST /v1/fairplay/asset/remove` | JSON `{id}`; drops that job and its file. Ready/failed jobs are also kept for up to 30 minutes of inactivity. |
+
+The home-screen **Apple Auth 授权** app (`/var/jb/Applications/AppleAuthImporter.app`,
+source `src/idroid_importer.m`) uses these same endpoints: it picks a `.fpauth` or 16-byte credential with
+`UIDocumentPickerViewController` and POSTs its bytes, shows the status, and erases with the same API.
+Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
+For CSRF protection, mutating endpoints accept only `application/octet-stream` for
+`/v1/fairplay/import` and `application/json` for the other POSTs (415 otherwise); the app and
+`AuthCompat` send those content types.
+
+CLI verbs of the same binary (they use the same state directory and do not need the HTTP server):
+- `idroid-fairplayd --state-dir DIR import <file> [--replace]`
+- `idroid-fairplayd --state-dir DIR status`
+- `idroid-fairplayd --state-dir DIR erase`
+- `idroid-fairplayd --state-dir DIR decrypt <input.ipa> <output.ipa> [--report FILE]`
+- default with no verb: serve HTTP on `--port` (default `6968`).
+
+How the App Store path uses it: `AuthCompat.dylib`'s `AppInstallDownloadTask` hook asks whether `available` is true; if so it posts the original source URL, polls the job, then rewrites `package_url` to the local `http://127.0.0.1:6968/v1/fairplay/asset/<id>` and sets `bytes_total`. It removes `hash_array`/`hash_size`/`hash_type` (the original chunks cannot describe decrypted bytes; this is the same no-hash shape the existing Configurator path uses) and keeps `sinf`. If the daemon has no authorization, cannot decrypt or fails validation, the hook leaves the old path untouched. It handles both the normal `dp=0` URL and the Configurator `dp>0` asset. The decrypted IPA is rebuilt out of place: every encrypted Mach-O slice has `cryptid` set to 0 and the pre-encryption CodeDirectory page hashes are checked where present; the input file is never modified.
+
 ## Runtime State, Configuration & Logs
 
 | Path (inside iOS guest) | Purpose |
@@ -44,8 +78,12 @@ CLI flags supported by `idroid-nacd`:
 | `/var/jb/var/db/idroid-auth/storefront.txt` | Optional storefront override when signed out (default: `143465-19,29`). |
 | `/var/jb/var/db/idroid-auth/auth_native_mode.txt` | Optional `/auth/v1/native` rewrite mode override: `mac-fast` (default), `fast`, `itunes-ua`, or `off`. |
 | `/var/jb/var/db/idroid-auth/AppleAccount_26A434` | On-demand extracted & SHA-256-verified macOS 27.0.1 (`26A434`) `AppleAccount` Mach-O (`4,771,992 B`, never bundled in `.deb`). |
+| `/var/jb/var/db/idroid-auth/fairplay/authorization.fpauth` | User-imported portable FairPlay authorization (`0600`, directory `0700`). Account-level secret, never bundled or logged. |
+| `/var/jb/var/db/idroid-auth/fairplay/credentials/*.bin` | User-imported 16-byte iPhone credentials (`0600`, named by SHA-256 prefix, never by the key). |
+| `/var/jb/var/db/idroid-auth/fairplay/work/` | Temporary source/decrypted IPAs for pending App Store installs (private directory, 30 minute idle cleanup, cleared by erase/restart). |
 | `/var/jb/tmp/anisetted.log` (rotates to `.log.1` at 512 KB) | `idroid-anisetted` operational log (zero PII). |
 | `/var/jb/tmp/nacd.log` (rotates to `.log.1` at 512 KB) | `idroid-nacd` operational log (zero PII). |
+| `/var/jb/tmp/fairplayd.log` (rotates to `.log.1` at 512 KB) | `idroid-fairplayd` operational log; never logs keys, SINFs or source URLs. |
 | `/var/jb/tmp/auth-compat.log` (rotates to `.log.1` at 512 KB) | `AuthCompat.dylib` trace log across hooked processes (zero PII: never logs emails, passwords, raw cookies, or tokens). |
 | `/var/jb/tmp/.run-auth-selftest` | Touching this file before boot triggers `idroid-auth-selftest` 12s after `idroid-anisetted` starts (writes `/var/jb/tmp/auth-selftest.log`). |
 
