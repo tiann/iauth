@@ -30,7 +30,7 @@
 
 - **iDroid** running `iOS 27.2.1` (`24B156`, `iPhone14,7`) on an arm64 Android device, in beta `0.12.0-408` or later. Earlier versions used Sileo and an environment that current iDroid no longer starts; see [After an iDroid update](https://iauth.cc/troubleshooting/#after-update).
 - In iDroid's settings on the Android side (long-press the iDroid icon → **Settings** → **Device** → **Package environment**), a bootstrap installed with **Install Bootstrap…** and **Enable tweak injection** turned on. Without tweak injection the package installs but iOS never loads its hooks.
-- [ElleKit](https://github.com/owngoal-dev/ellekit), which loads the hooks. It is a dependency of the package, so Irisin installs it too, from `https://apt.owngoal.dev`.
+- [ElleKit](https://github.com/owngoal-dev/ellekit), which loads the hooks. It is a dependency of the package, so Irisin installs it too—provided the `https://apt.owngoal.dev` repository is added and enabled in Irisin (see [Installation](#option-1-install-via-irisin-recommended)).
 - Internet access on the device (the first iCloud sign-in downloads ~55 MB from Apple's official CDN once to initialize on-device qualification and caches it locally).
 
 ---
@@ -44,8 +44,13 @@
    https://iauth.cc/
    ```
    *(Or open that URL in Safari and tap **Add to Irisin**.)*
-2. Search for **iDroid Apple Auth** (`dev.idroid.ext.appleauth`) and tap **Install**, then **Execute** in the queue.
-3. **Restart iDroid** (iDroid settings → **Shut down all instances**, then open it again) so the background services and compatibility hooks start cleanly.
+2. In **Repositories**, check that `https://apt.owngoal.dev` is also listed and enabled—ElleKit comes from this source. Irisin may offer it among its suggested/default repositories without enabling it by default. If it is not in your active repository list, tap **`+`** and add it (or enable it from the suggested list), then refresh the repositories:
+   ```text
+   https://apt.owngoal.dev
+   ```
+   If you only add `iauth.cc`, installation stops with `ellekit (>= 1.2)` reported as not found.
+3. Search for **iDroid Apple Auth** (`dev.idroid.ext.appleauth`) and tap **Install**, then **Execute** in the queue. **ElleKit** will be installed together with it.
+4. **Restart iDroid** (iDroid settings → **Shut down all instances**, then open it again) so the background services and compatibility hooks start cleanly.
 
 ### Option 2: Install a `.deb` Package Manually
 

@@ -3,7 +3,7 @@ description: iDroid 上使用 iAuth 的常见问题：装了没反应、ICLOUD_U
 heading: iAuth 常见问题
 nav: 排错
 lede: 按你看到的提示或现象查找。动手之前，先<a href="/zh/install/#update">更新 iAuth</a>，确认插件注入已打开，并完全重启 iDroid，多数问题这样就能解决。
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 <section data-faq>
 <h2 id="no-effect">装了 iAuth 却没有任何变化</h2>
@@ -63,6 +63,11 @@ updated: 2026-12-27
 <section data-faq>
 <h2 id="ellekit">ElleKit 装不上，提示“trying to overwrite TweakInject.dylib”</h2>
 <p>iAuth 0.6.0 及更早版本带有一个 ElleKit 里也有的文件。请先卸载旧的 iAuth，再安装当前版本。新版依赖 ElleKit，会一并安装，也能和其他插件共存。登录状态和已导入的授权都会保留。</p>
+</section>
+
+<section data-faq>
+<h2 id="ellekit-missing">安装提示找不到 ellekit (&gt;= 1.2)，无法准备安装</h2>
+<p>ElleKit 不在 iauth.cc 源里，而是在 OwnGoal 源 <code>https://apt.owngoal.dev</code> 里。Irisin 推荐了这个源，但不一定默认启用。打开 Irisin 的<b>软件源</b>：如果列表里没有 <code>https://apt.owngoal.dev</code>，点<b>+</b>添加它（或从推荐源里启用），刷新软件源后重新安装 iAuth，ElleKit 就会一起装进队列。</p>
 </section>
 
 <section data-faq>

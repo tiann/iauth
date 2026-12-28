@@ -3,7 +3,7 @@ description: How to install the bootstrap and turn on tweak injection in iDroid,
 heading: Install iAuth on iDroid
 nav: Install
 lede: Install the bootstrap and turn on tweak injection in iDroid, add <code>{{repo_url}}</code> to Irisin, install <strong>iDroid Apple Auth</strong>, then restart iDroid completely.
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 <h2 id="before">Before you start</h2>
 <ul>
@@ -33,6 +33,8 @@ updated: 2026-12-27
 <ol class="steps">
 <li>In iDroid, open this site in Safari and tap <b>Add to Irisin</b> below. Or open Irisin, go to <b>Repositories</b>, tap <b>+</b> and enter the address:
 <pre><code>{{repo_url}}</code></pre></li>
+<li>Add the dependency source too: in <b>Repositories</b>, check that <code>https://apt.owngoal.dev</code> is listed and enabled (ElleKit, which loads the hooks, comes from this source). Irisin may list it among its suggested repositories without enabling it by default. If it is missing, tap <b>+</b> and enter the address below (or enable it from the suggested list), then refresh the repositories. With only iauth.cc added, installation stops with <code>ellekit (&gt;= 1.2)</code> not found:
+<pre><code>https://apt.owngoal.dev</code></pre></li>
 <li>In Irisin, search for <b>iDroid Apple Auth</b>.</li>
 <li>Tap <b>Install</b>, then open the queue and tap <b>Execute</b>. The queue also contains <b>ElleKit</b>, which loads iAuth into iOS.</li>
 </ol>
@@ -56,7 +58,7 @@ updated: 2026-12-27
 <li>RootHide: <a href="{{roothide_url}}">iphoneos-arm64e {{version}}</a> {{roothide_size}}</li>
 <li>Rootless: <a href="{{rootless_url}}">iphoneos-arm64 {{version}}</a> {{rootless_size}}</li>
 </ul></li>
-<li>Open the file in the Files app, share it and choose <b>Irisin</b>, then install it there. If ElleKit is reported missing, install it in Irisin first; it is in the source <code>https://apt.owngoal.dev</code>, which Irisin offers by default.</li>
+<li>Open the file in the Files app, share it and choose <b>Irisin</b>, then install it there. If ElleKit is reported missing, install it in Irisin first; it is in the source <code>https://apt.owngoal.dev</code>. If that source is not yet listed under <b>Repositories</b> in Irisin, tap <b>+</b> to add it (or enable it from the suggested list), refresh, and try again.</li>
 <li><a href="#restart">Restart iDroid completely.</a></li>
 </ol>
 <p>In a terminal, <code>dpkg -i</code> works only as root. Without it you get <code>requested operation requires superuser privilege</code>; use Irisin instead.</p>

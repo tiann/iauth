@@ -3,7 +3,7 @@ description: Fixes for iAuth on iDroid: no effect after installing, ICLOUD_UNSUP
 heading: Fix problems with iAuth
 nav: Help
 lede: Find the message or symptom you see. If you haven't yet, first <a href="/install/#update">update iAuth</a>, check that tweak injection is on, and restart iDroid completely. That solves most cases.
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 <section data-faq>
 <h2 id="no-effect">iAuth is installed but nothing changed</h2>
@@ -63,6 +63,11 @@ updated: 2026-12-27
 <section data-faq>
 <h2 id="ellekit">ElleKit won't install: “trying to overwrite TweakInject.dylib”</h2>
 <p>iAuth 0.6.0 and earlier contain a file that is also in ElleKit. Remove that iAuth, then install the current version. It needs ElleKit and installs it too, and works next to other tweaks. Your sign-in and imported authorization are kept.</p>
+</section>
+
+<section data-faq>
+<h2 id="ellekit-missing">Install fails: “ellekit (&gt;= 1.2)” not found</h2>
+<p>ElleKit is not hosted on iauth.cc; it lives in the OwnGoal repository <code>https://apt.owngoal.dev</code>. Irisin suggests that source, but it may not be enabled by default. In Irisin, open <b>Repositories</b>: if <code>https://apt.owngoal.dev</code> is not listed, tap <b>+</b> and add it (or enable it from the suggested list). Refresh the repositories and install iAuth again; ElleKit will be added to the queue with it.</p>
 </section>
 
 <section data-faq>
