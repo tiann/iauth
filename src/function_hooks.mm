@@ -162,6 +162,7 @@ int install_function_hooks(const char *process) {
       "ind", "identityservicesd", "familycircled", "Preferences",
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
       "storekitd", "jetpackassetd", "MobileStore", "Setup", "PurpleBuddy",
+      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   static const char *const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",

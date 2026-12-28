@@ -6050,6 +6050,7 @@ static void auth_compat_init(void) {
       "akd", "accountsd", "appleaccountd", "cdpd", "mobileactivationd",
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled",
+      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   static const char* const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
@@ -6069,10 +6070,13 @@ static void auth_compat_init(void) {
   g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
   g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 
-  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore;
+  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
+                      strcmp(g_proc, "AuthKitUIService") == 0 ||
+                      strcmp(g_proc, "AuthenticationServicesUI") == 0 ||
+                      strcmp(g_proc, "AuthorizationPromptService") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
-  g_wants_icloud_align = g_wants_aa_hooks;
+  g_wants_icloud_align = g_wants_aa_hooks || strcmp(g_proc, "cloudd") == 0;
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
   if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;

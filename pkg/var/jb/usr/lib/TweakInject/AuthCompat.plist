@@ -12,6 +12,9 @@
 			<string>com.apple.stocks</string>
 			<string>com.apple.Music</string>
 			<string>com.apple.purplebuddy</string>
+			<string>com.apple.AuthKitUIService</string>
+			<string>com.apple.AuthenticationServicesUI</string>
+			<string>com.apple.AuthorizationPromptService</string>
 		</array>
 		<key>Executables</key>
 		<array>
@@ -22,6 +25,9 @@
 			<string>Music</string>
 			<string>MobileStore</string>
 			<string>PurpleBuddy</string>
+			<string>AuthKitUIService</string>
+			<string>AuthenticationServicesUI</string>
+			<string>AuthorizationPromptService</string>
 			<string>akd</string>
 			<string>accountsd</string>
 			<string>appleaccountd</string>
