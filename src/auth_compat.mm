@@ -2189,6 +2189,9 @@ static NSString* join_key_names(NSDictionary* d) {
 static NSString* const kMacStoreUA =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 
+static bool dd_is_buy_path(NSString* path);
+static bool dd_is_store_buy_host(NSString* host);
+
 static id rewrite_store_request(id req) {
   if (!g_is_store_proc || !req || ![req isKindOfClass:[NSURLRequest class]]) return req;
   NSURLRequest* urlReq = (NSURLRequest*)req;
@@ -2199,15 +2202,11 @@ static id rewrite_store_request(id req) {
   if (!url || !method || !host || !path) return req;
   if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) return req;
 
-  // 1) buyProduct on *-buy.itunes.apple.com:
+  // 1) buyProduct on *-buy.itunes.apple.com and confirmBuy on *-buylite.itunes.apple.com:
   //    Use MacAppStore (dt:1) UA to match our SAP-200 / mz_at0 / X-Token (dt:1) session and
   //    12-hex store_guid + kbsync(hardware6). Live-verified to return HTTP 200 st=0 songs=1
   //    dp=0 (plaintext universal iOS IPA from iosapps.itunes.apple.com) + sinfs=1!
-  if (g_is_appstored &&
-      ([host.lowercaseString isEqualToString:@"buy.itunes.apple.com"] ||
-       [host.lowercaseString hasSuffix:@"-buy.itunes.apple.com"]) &&
-      ([path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-       [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"])) {
+  if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {
     NSMutableURLRequest* mreq = [urlReq mutableCopy];
     if (!mreq) return req;
     [mreq setValue:kMacStoreUA forHTTPHeaderField:@"User-Agent"];
@@ -3097,7 +3096,8 @@ static void dd_set_hdr_ci_if_missing(NSMutableDictionary<NSString*, NSString*>* 
 
 static bool dd_is_buy_path(NSString* path) {
   return [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"];
+         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+         [path isEqualToString:@"/buy/v1/confirmBuy"];
 }
 
 static bool dd_is_buy_host(NSString* host) {
@@ -3105,6 +3105,17 @@ static bool dd_is_buy_host(NSString* host) {
   NSString* low = host.lowercaseString;
   return [low isEqualToString:@"buy.itunes.apple.com"] ||
          ([low hasSuffix:@"-buy.itunes.apple.com"] && [low hasPrefix:@"p"]);
+}
+
+static bool dd_is_buylite_host(NSString* host) {
+  if (!host.length) return false;
+  NSString* low = host.lowercaseString;
+  return [low isEqualToString:@"buylite.itunes.apple.com"] ||
+         ([low hasSuffix:@"-buylite.itunes.apple.com"] && [low hasPrefix:@"p"]);
+}
+
+static bool dd_is_store_buy_host(NSString* host) {
+  return dd_is_buy_host(host) || dd_is_buylite_host(host);
 }
 
 static bool dd_is_cloneable_buy_header(NSString* key) {
@@ -3165,7 +3176,7 @@ static void dd_capture_request(id req) {
   if (dsid > 0ULL) g_dd_dsid = dsid;
   if (dd_is_buy_host(host)) g_dd_buy_host = [host copy];
   if (isBuy) {
-    if (u.absoluteString.length > 0) g_dd_buy_url = [u.absoluteString copy];
+    if (u.absoluteString.length > 0 && dd_is_buy_host(host)) g_dd_buy_url = [u.absoluteString copy];
     NSString* ua = [ur valueForHTTPHeaderField:@"User-Agent"];
     if (ua.length > 0) g_dd_buy_ua = [ua copy];
     NSString* ck = [ur valueForHTTPHeaderField:@"Cookie"];
@@ -3448,7 +3459,7 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
     NSURLSessionTask* t = (NSURLSessionTask*)task;
     NSURLRequest* ur = t.currentRequest ?: t.originalRequest;
     if ([ur isKindOfClass:[NSURLRequest class]]) {
-      if (ur.URL.host.length > 0) host = ur.URL.host;
+      if (ur.URL.host.length > 0 && dd_is_buy_host(ur.URL.host)) host = ur.URL.host;
       sf = [ur valueForHTTPHeaderField:@"X-Apple-Store-Front"];
       xtok = [ur valueForHTTPHeaderField:@"X-Token"];
       cookie = [ur valueForHTTPHeaderField:@"Cookie"];
