@@ -1187,10 +1187,12 @@ static void hook_br_did_change(id, SEL, id, int changeType, id, id) {
 }
 
 static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-// Under the mutex, for each account: when it was last renewed (monotonic ms), and how many further
-// requests have been answered from that since.
+// Under the mutex, for each root AppleAccount: when it was last renewed (monotonic ms), and how
+// many further requests have been answered from that since.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
-constexpr int64_t kRenewFreshMs = 60000;
+static NSMutableDictionary<NSString*, NSNumber*>* g_aa_renew_failed = nil;
+constexpr int64_t kRenewFreshMs = 600000;
+constexpr int64_t kRenewFailBackoffMs = 600000;
 constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
 
 static NSString* acct_ident(id account) {
@@ -1205,6 +1207,17 @@ static NSString* acct_parent_type_ident(id account) {
   return acct_type_ident(parent);
 }
 
+static NSString* acct_root_aa_ident(id account) {
+  if (account && [account respondsToSelector:sel_registerName("parentAccount")]) {
+    id parent = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"));
+    if (parent && [acct_type_ident(parent) isEqualToString:@"com.apple.account.AppleAccount"]) {
+      NSString* pid = acct_ident(parent);
+      if (pid) return pid;
+    }
+  }
+  return acct_ident(account);
+}
+
 static void (*orig_acd_renew)(id, SEL, id, id, id) = nullptr;
 static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
   NSString* acctType = acct_type_ident(account);
@@ -1215,7 +1228,7 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
               [acctType isEqualToString:@"com.apple.account.DeviceLocator"] ||
               [acctType isEqualToString:@"com.apple.account.FindMyFriends"];
   if (isAA) {
-    NSString* acctIdent = acct_ident(account);
+    NSString* rootIdent = acct_root_aa_ident(account);
     id client = [self respondsToSelector:sel_registerName("client")]
         ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("client")) : nil;
     NSString* bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
@@ -1247,11 +1260,14 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
       return;
     }
     if (!is_interactive) {
+      int64_t now = monotonic_ms();
       pthread_mutex_lock(&g_aa_renew_mu);
-      NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
-      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < kRenewFreshMs;
+      NSArray<NSNumber*>* last = rootIdent ? g_aa_renewed[rootIdent] : nil;
+      bool recent = last != nil && now - last[0].longLongValue < kRenewFreshMs;
       long long answers = recent ? last[1].longLongValue + 1 : 0;
-      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
+      if (recent) g_aa_renewed[rootIdent] = @[ last[0], @(answers) ];
+      NSNumber* lastFail = (!recent && rootIdent) ? g_aa_renew_failed[rootIdent] : nil;
+      bool recentFail = lastFail != nil && now - lastFail.longLongValue < kRenewFailBackoffMs;
       pthread_mutex_unlock(&g_aa_renew_mu);
       if (recent) {
         static std::atomic<uint32_t> s_bg_drop{0};
@@ -1267,25 +1283,44 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
         }
         return;
       }
-      // Strip ShouldForce from background daemons so accountsd's own ACRateLimiter applies.
-      if ([options isKindOfClass:[NSDictionary class]] && ((NSDictionary*)options)[@"ShouldForce"]) {
-        NSMutableDictionary* m = [(NSDictionary*)options mutableCopy];
-        [m removeObjectForKey:@"ShouldForce"];
-        options = m;
+      if (recentFail) {
+        static std::atomic<uint32_t> s_bg_fail_drop{0};
+        uint32_t n = s_bg_fail_drop.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 100) == 0) {
+          logf("ACD renewCredentials backoff after recent failure #%u client=%s type=%s",
+               n, cstr, acctType.UTF8String ?: "?");
+        }
+        if (comp) {
+          void (^cb)(NSNumber*, NSError*) = comp;
+          cb(@(1), nil);  // ACAccountCredentialRenewResultRejected (signals backoff)
+        }
+        return;
       }
+      // Strip ShouldForce and avoid UI prompts for background daemons so they neither bypass
+      // accountsd's own ACRateLimiter nor pop up blocking modal password alerts.
+      NSMutableDictionary* m = [options isKindOfClass:[NSDictionary class]]
+          ? [(NSDictionary*)options mutableCopy]
+          : [NSMutableDictionary dictionaryWithCapacity:2];
+      [m removeObjectForKey:@"ShouldForce"];
+      m[@"ShouldAvoidUI"] = @YES;
+      options = m;
     }
     NSString* typeCopy = [acctType copy];
     void (^origCb)(NSNumber*, NSError*) = comp;
     void (^wrap)(NSNumber*, NSError*) = ^(NSNumber* resObj, NSError* err) {
       long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
-      if (rv == 0L) {
-        pthread_mutex_lock(&g_aa_renew_mu);
-        if (acctIdent) {
+      pthread_mutex_lock(&g_aa_renew_mu);
+      if (rootIdent) {
+        if (rv == 0L) {
           if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
-          g_aa_renewed[acctIdent] = @[ @(monotonic_ms()), @0 ];
+          g_aa_renewed[rootIdent] = @[ @(monotonic_ms()), @0 ];
+          [g_aa_renew_failed removeObjectForKey:rootIdent];
+        } else if (!is_interactive) {
+          if (!g_aa_renew_failed) g_aa_renew_failed = [NSMutableDictionary dictionaryWithCapacity:4];
+          g_aa_renew_failed[rootIdent] = @(monotonic_ms());
         }
-        pthread_mutex_unlock(&g_aa_renew_mu);
       }
+      pthread_mutex_unlock(&g_aa_renew_mu);
       logf("ACD renewCredentials client=%s type=%s res=%ld err=%s:%ld",
            clientTag.UTF8String ?: "unknown", typeCopy.UTF8String ?: "?", rv,
            (err && err.domain.UTF8String) ? err.domain.UTF8String : "none",
