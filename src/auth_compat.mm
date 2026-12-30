@@ -2410,8 +2410,8 @@ static id rewrite_store_request(id req) {
   if (mode == AuthNativeMode::kMacFast || mode == AuthNativeMode::kFast) {
     NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     if (!comps) return req;
-    // Without the trailing slash Apple may answer with a redirect. NSURL.path leaves the slash out.
-    comps.path = @"/auth/v1/native/fast/";
+    // Apple 301-redirects the slashed path and AMS treats the redirect as a sign-in failure; the canonical path has no trailing slash.
+    comps.path = @"/auth/v1/native/fast";
     if (!comps.URL) return req;
     mreq.URL = comps.URL;
     if (mode == AuthNativeMode::kMacFast) {
@@ -2420,9 +2420,9 @@ static id rewrite_store_request(id req) {
       if (get_cached_gsa_identity(nullptr, nullptr, &lu) && lu.length > 0) {
         [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
       }
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/ + MacAppStore (dt:1)");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast + MacAppStore (dt:1)");
     } else {
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast");
     }
     return mreq;
   }
