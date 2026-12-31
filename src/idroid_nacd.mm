@@ -13,6 +13,7 @@
 // under <bootstrap>/var/db/idroid-auth/AppleAccount_26A434.
 
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -1453,6 +1454,13 @@ void* handle_client(void* arg) {
     std::string method = first_line.substr(0, sp1);
     std::string target = first_line.substr(sp1 + 1, sp2 - sp1 - 1);
     std::string path = target.substr(0, target.find('?'));
+
+    const std::string_view head(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    if (!idroid::is_local_client_request(head)) {
+      write_json(fd, 403, "Forbidden", @{@"error": @"forbidden"});
+      close(fd);
+      return nullptr;
+    }
 
     if (method == "GET" && (path == "/health" || path == "/absinthe-healthz")) {
       write_json(fd, 200, "OK", g_daemon->health());

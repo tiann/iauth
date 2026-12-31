@@ -2,6 +2,8 @@
 
 `AuthCompat.dylib` talks to the local daemons (`idroid-anisetted`, `idroid-nacd`, `idroid-fairplayd`) over plain POSIX sockets so `NSURLSession` hooks never re-enter.
 
+All three daemons answer `403` to browser requests: ones with `Origin`, with a `Sec-Fetch-Site` other than `none`, or with a `Host` that is not loopback (`src/local_request_guard.h`).
+
 `<jbroot>` is the root of the bootstrap: `/var/jb` on rootless, a `.jbroot-*` directory on RootHide, where a terminal shows it as `/`. See [Bootstraps](architecture.md#bootstraps).
 
 ## `idroid-anisetted` HTTP API (`127.0.0.1:6969`)

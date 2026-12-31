@@ -18,6 +18,7 @@
 // a key without a UI: import, status, erase, decrypt.
 
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <Foundation/Foundation.h>
 
@@ -1157,6 +1158,7 @@ struct HttpRequest {
   std::string query;
   std::map<std::string, std::string> headers;
   std::vector<uint8_t> body;
+  bool from_local_client = false;
 };
 
 bool send_all(int fd, const void* data, size_t len) {
@@ -1216,6 +1218,7 @@ bool parse_http_request(int fd, HttpRequest* out) {
       if (pos != std::string_view::npos) {
         header_end = pos + 4;
         std::string hdrs(sv.substr(0, pos));
+        out->from_local_client = idroid::is_local_client_request(hdrs);
         size_t eol = hdrs.find("\r\n");
         if (eol == std::string::npos) return false;
         std::string line = hdrs.substr(0, eol);
@@ -1543,6 +1546,13 @@ void* handle_http_client(void* arg) {
     HttpRequest rq;
     if (!parse_http_request(fd, &rq)) {
       reply_json(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"malformed request"});
+      close(fd);
+      return nullptr;
+    }
+
+    if (!rq.from_local_client) {
+      ipa::secure_zero(rq.body);
+      reply_json(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"forbidden"});
       close(fd);
       return nullptr;
     }

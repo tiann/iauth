@@ -5,6 +5,7 @@
 // MbedTLS 3.6.2 and uses native NSURLSession for HTTPS transport to Apple.
 
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -2373,6 +2374,13 @@ void* handle_http_client(void* arg) {
       req_body.assign(buf.begin() + hdr_end, buf.begin() + hdr_end + take);
     }
 
+    const std::string_view head(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    if (!idroid::is_local_client_request(head)) {
+      write_json(fd, 403, "Forbidden", @{@"error": @"forbidden"});
+      close(fd);
+      return nullptr;
+    }
+
     if (method == "GET" && path == "/health") {
       write_json(fd, 200, "OK", g_state->health());
     } else if (method == "GET" && (path == "/" || path == "/v1/anisette" || path == "/anisette" || path == "/reprovision")) {
@@ -2397,7 +2405,7 @@ void* handle_http_client(void* arg) {
         write_json(fd, 503, "Service Unavailable",
                    @{@"error": [NSString stringWithUTF8String:err.c_str()]});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/store/erase") {
+    } else if (method == "POST" && path == "/store/erase") {
       g_state->erase_store_amd();
       write_json(fd, 200, "OK", @{@"erased": @YES});
     } else if (method == "POST" && path == "/store/start") {
@@ -2442,7 +2450,7 @@ void* handle_http_client(void* arg) {
       } else {
         write_json(fd, 405, "Method Not Allowed", @{@"error": @"method not allowed"});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/md/erase") {
+    } else if (method == "POST" && path == "/md/erase") {
       uint64_t dsid = strtoull(query_param(target, "dsid").c_str(), nullptr, 10);
       if (dsid == 0) {
         write_json(fd, 400, "Bad Request", @{@"error": @"missing dsid"});
