@@ -2829,16 +2829,41 @@ constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
 // took them for up to 10 minutes and refused them after 23, so an older one is renewed when it can be.
 constexpr long long kConfiguratorSessionFreshSec = 600;
 
-// GET /v1/configurator/status, true only when the daemon answers that there is no session.
-static bool configurator_signed_out() {
+static NSDictionary* configurator_status() {
   int st = 0;
   std::vector<uint8_t> resp;
   if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
-    return false;
+    return nil;
   }
   id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
                                               options:0 error:nil];
-  return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
+  return [status isKindOfClass:[NSDictionary class]] ? status : nil;
+}
+
+// A saved session is not enough: Apple refuses it once it is no longer fresh, and the daemon
+// reports age -1 for one loaded from disk. Either way the user has to sign in again in iAuth.
+static bool configurator_needs_sign_in() {
+  NSDictionary* status = configurator_status();
+  if (!status || !status[@"authenticated"]) return false;
+  if (![status[@"authenticated"] boolValue]) return true;
+  id ageObj = status[@"age"];
+  const long long age = [ageObj isKindOfClass:[NSNumber class]] ? [ageObj longLongValue] : -1;
+  return age < 0 || age >= kConfiguratorSessionFreshSec;
+}
+
+// The daemon wraps an upstream refusal as "HTTP 502 (HTTP 401)"; that is still an auth failure.
+static bool configurator_auth_error(NSString* err) {
+  return [err hasPrefix:@"HTTP 401"] || [err containsString:@"(HTTP 401)"];
+}
+
+// The iAuth app has no button to clear a stale Configurator session. Do it here once Apple has
+// refused it, so the next sign-in starts clean instead of reusing the dead session forever.
+static void configurator_erase_stale_session() {
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (local_http("POST", "/v1/configurator/erase", nullptr, nullptr, 0, &st, resp) && st == 200) {
+    logf("Configurator stale session erased");
+  }
 }
 
 // The App Store just checked the password. If Apple accepted it, or only turned the check away, accountsd
@@ -2856,7 +2881,12 @@ static bool wait_for_configurator_session() {
     id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
                                                 options:0 error:nil];
     if (![status isKindOfClass:[NSDictionary class]]) return false;
-    if ([status[@"authenticated"] boolValue]) return true;
+    if ([status[@"authenticated"] boolValue]) {
+      id ageObj = status[@"age"];
+      const long long age = [ageObj isKindOfClass:[NSNumber class]] ? [ageObj longLongValue] : -1;
+      if (age >= 0 && age < kConfiguratorSessionFreshSec) return true;
+      if (![status[@"authenticating"] boolValue]) return false;
+    }
     const bool running = [status[@"authenticating"] boolValue];
     if (begun && !running) return false;  // refused, or it needs a two-factor code
     begun = begun || running;
@@ -3056,10 +3086,11 @@ static NSDictionary* answer_for_redownload(uint64_t itemId, uint64_t dsid, NSStr
     }
     logf("Configurator miss after a server error item=%llu err=%s",
          static_cast<unsigned long long>(itemId), err.UTF8String ?: "unknown");
-    if (![err hasPrefix:@"HTTP 401"]) return nil;
+    if (!configurator_auth_error(err)) return nil;
     if (attempt > 0 || !store_password_just_entered() || !wait_for_configurator_session()) break;
   }
-  if (!configurator_signed_out()) return nil;
+  if (!configurator_needs_sign_in()) return nil;
+  configurator_erase_stale_session();
   NSDictionary* dialog = @{@"message": @"", @"explanation": @"", @"defaultButton": @"ok", @"okButtonString": @"OK"};
   id reply = ask_for_configurator_sign_in(@{
     @"failureType": @"", @"customerMessage": @"", @"cancel-purchase-batch": @YES, @"dialog": dialog,
@@ -3358,7 +3389,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               }
               logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
-              sessionMissing = [cfgErr hasPrefix:@"HTTP 401"];
+              sessionMissing = configurator_auth_error(cfgErr);
               return false;
             }
           };
@@ -3392,8 +3423,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 if (acquire()) return;
               }
               id answer = origDecoded;
-              if (isIncompat && configurator_signed_out()) {
-                logf("Configurator session missing: pointing the dialog to the iAuth app");
+              if (isIncompat && configurator_needs_sign_in()) {
+                configurator_erase_stale_session();
+                logf("Configurator session missing or stale: pointing the dialog to the iAuth app");
                 answer = ask_for_configurator_sign_in(origDecoded);
               }
               if (orig_purchase_proto_handle) {
