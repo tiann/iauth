@@ -1535,8 +1535,16 @@ bool parse_sinf_payload(NSDictionary* body, std::vector<ipa::Bytes>* out, std::s
   return true;
 }
 
+// Every connection gets a thread and its own request buffer, and the daemon runs as root:
+// cap how many can be in flight instead of letting one local client open thousands.
+constexpr int kMaxClients = 16;
+std::atomic<int> g_active_clients{0};
+
 void* handle_http_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  struct ClientSlot {
+    ~ClientSlot() { g_active_clients.fetch_sub(1); }
+  } slot;
   @autoreleasepool {
     struct timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1853,11 +1861,18 @@ int main(int argc, char** argv) {
           usleep(50000);
           continue;
         }
+        if (g_active_clients.fetch_add(1) >= kMaxClients) {
+          g_active_clients.fetch_sub(1);
+          reply_json(cfd, 503, "Service Unavailable", @{@"ok": @NO, @"error": @"busy"});
+          close(cfd);
+          continue;
+        }
         pthread_t th;
         if (pthread_create(&th, nullptr, handle_http_client,
                            reinterpret_cast<void*>(static_cast<intptr_t>(cfd))) == 0) {
           pthread_detach(th);
         } else {
+          g_active_clients.fetch_sub(1);
           close(cfd);
         }
       }
