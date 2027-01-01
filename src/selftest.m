@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include "daemon_setup.h"
 #include "jbroot.h"
 
 @interface AKAnisetteProvisioningController : NSObject
@@ -43,7 +44,7 @@ static void sync_post_sap(FILE *fp) {
 
 int main(void) {
   @autoreleasepool {
-    FILE *fp = fopen(idroid_jbpath("/tmp/auth-selftest.log"), "a");
+    FILE *fp = idroid_open_log("/tmp/auth-selftest.log");
     if (!fp) fp = stderr;
     fprintf(fp, "[selftest] start pid=%d\n", getpid());
     fflush(fp);

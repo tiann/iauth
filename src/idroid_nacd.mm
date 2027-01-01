@@ -109,10 +109,7 @@ int64_t monotonic_ms() {
 
 void log_open() {
   pthread_mutex_lock(&g_log_mu);
-  if (!g_log_fp) {
-    g_log_fp = fopen(log_path(), "a");
-    if (g_log_fp) chmod(log_path(), 0644);
-  }
+  if (!g_log_fp) g_log_fp = idroid_open_log("/tmp/nacd.log");
   pthread_mutex_unlock(&g_log_mu);
 }
 
@@ -138,8 +135,7 @@ void logf(const char* fmt, ...) {
     if (ftell(g_log_fp) >= kLogMaxBytes) {
       fclose(g_log_fp);
       rename(log_path(), log_backup_path());
-      g_log_fp = fopen(log_path(), "a");
-      if (g_log_fp) chmod(log_path(), 0644);
+      g_log_fp = idroid_open_log("/tmp/nacd.log");
     }
     if (g_log_fp) {
       fputs(line, g_log_fp);

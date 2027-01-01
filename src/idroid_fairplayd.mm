@@ -141,8 +141,7 @@ void log_open() {
   if (stat(log_path(), &st) == 0 && st.st_size >= kLogMaxBytes) {
     rename(log_path(), log_backup_path());
   }
-  g_log_fp = fopen(log_path(), "a");
-  if (g_log_fp) chmod(log_path(), 0644);
+  g_log_fp = idroid_open_log("/tmp/fairplayd.log");
 }
 
 void log_close() {

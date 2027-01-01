@@ -117,10 +117,7 @@ std::atomic<bool> g_stop{false};
 
 void log_open() {
   std::lock_guard<std::mutex> lk(g_log_mu);
-  if (!g_log_fp) {
-    g_log_fp = fopen(log_path(), "a");
-    if (g_log_fp) chmod(log_path(), 0644);
-  }
+  if (!g_log_fp) g_log_fp = idroid_open_log("/tmp/anisetted.log");
 }
 
 void logf(const char* fmt, ...) {
@@ -146,8 +143,7 @@ void logf(const char* fmt, ...) {
     if (pos >= kLogMaxBytes) {
       fclose(g_log_fp);
       rename(log_path(), log_backup_path());
-      g_log_fp = fopen(log_path(), "a");
-      if (g_log_fp) chmod(log_path(), 0644);
+      g_log_fp = idroid_open_log("/tmp/anisetted.log");
     }
   }
   if (g_log_fp) {
