@@ -526,6 +526,27 @@ void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, c
   if (!url_wants_aligned_identity(urlStr)) return;
 
   bool isIcloud = url_is_icloud_host(urlStr);
+
+  // Accepting the terms leaves termsAccepted=true in a cookie for /setup/ on setup.icloud.com, and
+  // the sign-in request carries no Cookie header of its own: without one, a session that accepted
+  // the terms looks like a new one and is refused again. Pass on what this process already holds.
+  NSString* reqHost = mreq.URL.host.lowercaseString;
+  NSString* reqPath = mreq.URL.path ?: @"";
+  if (([reqHost isEqualToString:@"setup.icloud.com"] ||
+       [reqHost isEqualToString:@"setup.icloud.com.cn"]) &&
+      [reqPath hasPrefix:@"/setup/"] &&
+      [mreq valueForHTTPHeaderField:@"Cookie"] == nil) {
+    NSArray<NSHTTPCookie*>* cookies =
+        [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookiesForURL:mreq.URL];
+    if (cookies.count > 0) {
+      NSDictionary* fields = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
+      NSString* header = fields[@"Cookie"];
+      if ([header isKindOfClass:[NSString class]] && header.length > 0) {
+        [mreq setValue:header forHTTPHeaderField:@"Cookie"];
+      }
+    }
+  }
+
   NSString* ci = nil;
   NSString* did = nil;
   NSString* lu = nil;
@@ -757,6 +778,13 @@ constexpr uint32_t kResetRunMax = 6;       // orders carried out in a run, after
 static pthread_mutex_t g_reset_mu = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_last_reset_ms = 0;
 static uint32_t g_reset_run = 0;
+
+// setup.icloud.com answers an account that has not accepted the iCloud terms with HTTP 409 and
+// ErrorID MOBILEME_TERMS_OF_SERVICE_UPDATE. Once the terms are accepted the same endpoint answers
+// with the next refusal instead (ICLOUD_UNSUPPORTED_DEVICE), so what the alert says is taken from
+// the last answer the endpoint gave, not from a clock: a terms refusal sets this, and any other
+// answer clears it.
+static std::atomic<bool> g_signin_terms_required{false};
 
 static void answer_anisette_reset(const char* reason, void (^completion)(BOOL, NSError*)) {
   if (!completion) return;
@@ -2007,12 +2035,16 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSDictionary* body = nil;
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        body = (NSDictionary*)pl;
+        bkeys = join_key_names(body);
+      }
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
@@ -2020,6 +2052,15 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
          mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
          bkeys.UTF8String ?: "none");
+    if ([path hasPrefix:@"/setup/signin/v2/login"]) {
+      id errId = body[@"ErrorID"];
+      bool named = [errId isKindOfClass:[NSString class]] && [(NSString*)errId length] > 0;
+      bool terms = httpSt == 409 && named &&
+                   [(NSString*)errId isEqualToString:@"MOBILEME_TERMS_OF_SERVICE_UPDATE"];
+      g_signin_terms_required.store(terms, std::memory_order_release);
+      if (named) logf("signin %ld ErrorID=%s terms=%d", httpSt, [(NSString*)errId UTF8String],
+                      terms ? 1 : 0);
+    }
   }
   return ret;
 }
@@ -3006,11 +3047,21 @@ static void explain_unsupported_device(UIAlertController* alert) {
   NSString* const code = @"ICLOUD_UNSUPPORTED_DEVICE";
   if (![alert.title containsString:code] && ![alert.message containsString:code]) return;
   bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+  bool terms = g_signin_terms_required.load(std::memory_order_acquire);
   NSString* title = @"iCloud Refused This Device";
   NSString* body = @"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again.";
-  alert.title = iauth_app_text(title) ?: (chinese ? @"iCloud 拒绝了此设备" : title);
-  alert.message = [NSString stringWithFormat:@"%@\n\n%@", iauth_app_text(body)
-      ?: (chinese ? @"这通常是因为该 Apple 账户从未使用过 iCloud。请先在浏览器中登录 icloud.com（中国大陆账户请使用 icloud.com.cn）并同意 iCloud 条款，然后回到这里重新登录。" : body), code];
+  NSString* titleZh = @"iCloud 拒绝了此设备";
+  NSString* bodyZh = @"这通常是因为该 Apple 账户从未使用过 iCloud。请先在浏览器中登录 icloud.com（中国大陆账户请使用 icloud.com.cn）并同意 iCloud 条款，然后回到这里重新登录。";
+  if (terms) {
+    // setup.icloud.com said so in the 409 body: this is the terms step, not an unsupported device.
+    title = @"iCloud Needs Its Terms Accepted";
+    body = @"This Apple Account has not accepted the iCloud terms, and setup.icloud.com refused the sign-in for that reason. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China), accept the terms, then sign in here again.";
+    titleZh = @"iCloud 需要先同意条款";
+    bodyZh = @"此 Apple 账户尚未同意 iCloud 条款，setup.icloud.com 因此拒绝了本次登录。请先在浏览器中登录 icloud.com（中国大陆账户请使用 icloud.com.cn）并同意条款，然后回到这里重新登录。";
+  }
+  alert.title = iauth_app_text(title) ?: (chinese ? titleZh : title);
+  alert.message = [NSString stringWithFormat:@"%@\n\n%@",
+                                            iauth_app_text(body) ?: (chinese ? bodyZh : body), code];
 
   // The sign-in waits for the alert's own button, so the added one has to do that button's work too.
   UIAlertAction* dismiss = alert.actions.count == 1 ? alert.actions.firstObject : nil;
@@ -3029,7 +3080,8 @@ static void explain_unsupported_device(UIAlertController* alert) {
       [[objc_getClass("UIApplication") sharedApplication] openURL:url options:@{} completionHandler:nil];
     }]];
   }
-  logf("explained ICLOUD_UNSUPPORTED_DEVICE alert (guide button=%d)", linked ? 1 : 0);
+  logf("explained ICLOUD_UNSUPPORTED_DEVICE alert (guide button=%d, terms=%d)", linked ? 1 : 0,
+       terms ? 1 : 0);
 }
 
 static void (*orig_present_vc)(id, SEL, id, BOOL, id) = nullptr;
