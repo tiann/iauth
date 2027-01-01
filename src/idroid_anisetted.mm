@@ -526,13 +526,35 @@ class AuthState {
   }
 
   NSDictionary* get_gsa_anisette(bool force_reprovision, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
     if (force_reprovision) {
+      std::lock_guard<std::mutex> lk(mu_);
       gsa_profile_.reset();
       unlink(gsa_profile_path().c_str());
     }
-    if (!gsa_profile_) {
-      if (!provision_gsa_locked(err_out)) return nil;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (gsa_profile_) return gsa_anisette_locked(err_out);
+    }
+    // Provisioning talks to Apple for up to a minute. It runs under prov_mu_ and not under mu_, so
+    // every other request is still answered; a second caller waits here and then finds the profile
+    // the first one installed instead of starting another round.
+    {
+      std::lock_guard<std::mutex> prov(prov_mu_);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (gsa_profile_) return gsa_anisette_locked(err_out);
+      }
+      if (!provision_gsa(err_out)) return nil;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    return gsa_anisette_locked(err_out);
+  }
+
+  // Caller holds mu_.
+  NSDictionary* gsa_anisette_locked(std::string* err_out) {
+    if (!gsa_profile_) {  // erased while this call was provisioning
+      if (err_out) *err_out = "GSA profile cleared";
+      return nil;
     }
     time_t now = time(nullptr);
     std::string otp;
@@ -584,13 +606,32 @@ class AuthState {
   }
 
   NSDictionary* get_store_amd(bool force_reprovision, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
     if (force_reprovision) {
+      std::lock_guard<std::mutex> lk(mu_);
       store_profile_.reset();
       unlink(store_profile_path().c_str());
     }
-    if (!store_profile_) {
-      if (!provision_store_locked(err_out)) return nil;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (store_profile_) return store_amd_locked(err_out);
+    }
+    {
+      std::lock_guard<std::mutex> prov(prov_mu_);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (store_profile_) return store_amd_locked(err_out);
+      }
+      if (!provision_store(err_out)) return nil;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    return store_amd_locked(err_out);
+  }
+
+  // Caller holds mu_.
+  NSDictionary* store_amd_locked(std::string* err_out) {
+    if (!store_profile_) {  // erased while this call was provisioning
+      if (err_out) *err_out = "Store profile cleared";
+      return nil;
     }
     time_t now = time(nullptr);
     std::string otp;
@@ -873,11 +914,27 @@ class AuthState {
     }
   }
 
-  bool mescal_sign(const std::vector<uint8_t>& body, std::vector<uint8_t>& sig_out, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!sap_ || !sap_->ready()) {
-      if (!prepare_sap_locked(err_out)) return false;
+  bool mescal_sign(const std::vector<uint8_t>& body, std::vector<uint8_t>& sig_out,
+                  std::string* err_out) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (sap_ && sap_->ready()) return sap_sign_locked(body, sig_out, err_out);
     }
+    {
+      std::lock_guard<std::mutex> prov(prov_mu_);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (sap_ && sap_->ready()) return sap_sign_locked(body, sig_out, err_out);
+      }
+      if (!prepare_sap(err_out)) return false;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    return sap_sign_locked(body, sig_out, err_out);
+  }
+
+  // Caller holds mu_ and a ready SAP session.
+  bool sap_sign_locked(const std::vector<uint8_t>& body, std::vector<uint8_t>& sig_out,
+                       std::string* err_out) {
     try {
       auto sig = sap_->sign(apple_auth::ByteView(body.data(), body.size()));
       sig_out.assign(sig.begin(), sig.end());
@@ -1810,7 +1867,7 @@ class AuthState {
     }
   }
 
-  NSDictionary<NSString*, NSString*>* gsa_headers_locked() const {
+  NSDictionary<NSString*, NSString*>* gsa_headers() const {
     time_t now = time(nullptr);
     std::string ctime = utc_iso8601(now);
     return @{
@@ -1831,9 +1888,9 @@ class AuthState {
     };
   }
 
-  bool fetch_gsa_spim_locked(NSString** start_url_out, NSString** end_url_out,
-                             NSData** spim_out, std::string* err_out) {
-    auto hdrs = gsa_headers_locked();
+  bool fetch_gsa_spim(NSString** start_url_out, NSString** end_url_out, NSData** spim_out,
+                      std::string* err_out) {
+    auto hdrs = gsa_headers();
     long st = 0;
     std::string herr;
 
@@ -1857,7 +1914,7 @@ class AuthState {
     }
 
     NSData* emptyReq = encode_xml_plist(@{@"Header": @{}, @"Request": @{}});
-    NSData* startData = sync_https_request(@"POST", startUrl, gsa_headers_locked(), emptyReq, &st, &herr);
+    NSData* startData = sync_https_request(@"POST", startUrl, gsa_headers(), emptyReq, &st, &herr);
     if (!startData || st != 200) {
       std::string msg = "midStartProvisioning failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
@@ -1879,12 +1936,12 @@ class AuthState {
     return true;
   }
 
-  bool provision_gsa_locked(std::string* err_out) {
+  bool provision_gsa(std::string* err_out) {
     logf("PROV   starting GSA Anisette provisioning...");
     NSString* startUrl = nil;
     NSString* endUrl = nil;
     NSData* spim = nil;
-    if (!fetch_gsa_spim_locked(&startUrl, &endUrl, &spim, err_out)) return false;
+    if (!fetch_gsa_spim(&startUrl, &endUrl, &spim, err_out)) return false;
     logf("PROV   midStartProvisioning OK (spim=%lu bytes)", static_cast<unsigned long>(spim.length));
 
     std::unique_ptr<apple_auth::ProvisioningSession> ps;
@@ -1907,7 +1964,7 @@ class AuthState {
       @"Header": @{},
       @"Request": @{@"cpim": [NSString stringWithUTF8String:cpim_b64.c_str()]},
     });
-    NSData* finData = sync_https_request(@"POST", endUrl, gsa_headers_locked(), finReq, &st, &herr);
+    NSData* finData = sync_https_request(@"POST", endUrl, gsa_headers(), finReq, &st, &herr);
     if (!finData || st != 200) {
       std::string msg = "midFinishProvisioning failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
@@ -1944,6 +2001,7 @@ class AuthState {
       memcpy(tk_blk.data(), tk.bytes, 16);
       auto prof = ps->finish(apple_auth::ByteView(static_cast<const uint8_t*>(ptm.bytes), ptm.length), tk_blk);
       auto exported = prof.export_file(hw_, kProfileFilename);
+      std::lock_guard<std::mutex> lk(mu_);
       routing_info_ = (rinfoStr && rinfoStr.length > 0) ? [rinfoStr UTF8String] : kDefaultRinfo;
       write_file_atomic(gsa_profile_path(), exported.data(), exported.size());
       save_identity_locked();
@@ -1959,10 +2017,10 @@ class AuthState {
     }
   }
 
-  bool provision_store_locked(std::string* err_out) {
+  bool provision_store(std::string* err_out) {
     logf("STORE  starting Store AMD provisioning...");
     NSData* spim = nil;
-    if (!fetch_gsa_spim_locked(nullptr, nullptr, &spim, err_out)) return false;
+    if (!fetch_gsa_spim(nullptr, nullptr, &spim, err_out)) return false;
 
     std::unique_ptr<apple_auth::ProvisioningSession> ps;
     std::string cpim_b64;
@@ -2012,6 +2070,7 @@ class AuthState {
       memcpy(tk_blk.data(), tk.bytes, 16);
       auto prof = ps->finish(apple_auth::ByteView(static_cast<const uint8_t*>(si.bytes), si.length), tk_blk);
       auto exported = prof.export_file(hw_, kProfileFilename);
+      std::lock_guard<std::mutex> lk(mu_);
       write_file_atomic(store_profile_path(), exported.data(), exported.size());
       save_identity_locked();
       store_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
@@ -2025,7 +2084,7 @@ class AuthState {
     }
   }
 
-  bool prepare_sap_locked(std::string* err_out) {
+  bool prepare_sap(std::string* err_out) {
     logf("SAP    initializing SAP-200 session...");
     long st = 0;
     std::string herr;
@@ -2091,7 +2150,10 @@ class AuthState {
         return false;
       }
       pending->finish(apple_auth::ByteView(static_cast<const uint8_t*>(replyBuf.bytes), replyBuf.length));
-      sap_ = std::move(pending);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        sap_ = std::move(pending);
+      }
       logf("SAP    SAP-200 session ready!");
       return true;
     } catch (const std::exception& e) {
@@ -2252,6 +2314,9 @@ class AuthState {
 
   std::string state_dir_;
   std::mutex mu_;
+  // Serializes the provisioning that talks to Apple. It is taken before mu_, and the network calls
+  // run while only this one is held, so a slow Apple endpoint cannot stop the daemon answering.
+  std::mutex prov_mu_;
   std::string device_id_;
   apple_auth::HardwareId hw_{};
   std::string local_user_hash_;
