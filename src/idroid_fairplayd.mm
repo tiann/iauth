@@ -24,6 +24,7 @@
 
 #include <arpa/inet.h>
 #include <algorithm>
+#include <cctype>
 #include <dirent.h>
 #include <optional>
 #include <atomic>
@@ -620,6 +621,88 @@ bool is_retryable_download_failure(NSError* err, long status, bool blocked_redir
   return status == 408 || status == 429 || (status >= 500 && status <= 599);
 }
 
+// What a cancelled download had fetched. appstored has no pause of its own for a running task: it
+// cancels the task, and starts a new one when the user resumes. Kept by the file's address without
+// the query, for as long as below, and the latest ones only, since each holds its data on disk.
+constexpr int64_t kPartialTtlMs = 60LL * 60LL * 1000LL;
+constexpr size_t kMaxPartials = 3;
+struct Partial {
+  NSData* resume_data = nil;
+  int64_t saved_ms = 0;
+};
+std::map<std::string, Partial> g_partials;
+std::mutex g_partials_mu;
+
+std::string partial_key(NSURL* url) {
+  return std::string(url.host.UTF8String ?: "") + (url.path.UTF8String ?: "");
+}
+
+// The fetched part is a file of its own, which the data names. Nothing removes it unless it is used.
+void discard_partial(NSData* resume_data) {
+  static const char kPrefix[] = "CFNetworkDownload_";
+  const char* p = static_cast<const char*>(resume_data.bytes);
+  const char* end = p + resume_data.length;
+  const char* at = resume_data.length > 0 ? std::search(p, end, kPrefix, kPrefix + sizeof(kPrefix) - 1) : end;
+  if (at == end) return;
+  std::string name;
+  while (at != end && name.size() < 64 &&
+         (isalnum(static_cast<unsigned char>(*at)) || *at == '_' || *at == '.')) {
+    name += *at++;
+  }
+  const size_t suffix = name.find(".tmp");
+  if (suffix == std::string::npos) return;
+  name.resize(suffix + 4);
+  unlink(path_join(NSTemporaryDirectory().fileSystemRepresentation, name).c_str());
+}
+
+void prune_partials(size_t keep) {
+  std::vector<NSData*> drop;
+  {
+    std::lock_guard<std::mutex> lk(g_partials_mu);
+    const int64_t now = now_ms();
+    for (auto it = g_partials.begin(); it != g_partials.end();) {
+      if (now - it->second.saved_ms > kPartialTtlMs) {
+        drop.push_back(it->second.resume_data);
+        it = g_partials.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (g_partials.size() > keep) {
+      auto oldest = std::min_element(g_partials.begin(), g_partials.end(), [](const auto& a, const auto& b) {
+        return a.second.saved_ms < b.second.saved_ms;
+      });
+      drop.push_back(oldest->second.resume_data);
+      g_partials.erase(oldest);
+    }
+  }
+  for (NSData* d : drop) discard_partial(d);
+}
+
+void save_partial(const std::string& key, NSData* resume_data) {
+  if (resume_data.length == 0) return;
+  NSData* old = nil;
+  {
+    std::lock_guard<std::mutex> lk(g_partials_mu);
+    Partial& p = g_partials[key];
+    old = p.resume_data;
+    p.resume_data = resume_data;
+    p.saved_ms = now_ms();
+  }
+  discard_partial(old);
+  prune_partials(kMaxPartials);
+}
+
+NSData* take_partial(const std::string& key) {
+  prune_partials(kMaxPartials);
+  std::lock_guard<std::mutex> lk(g_partials_mu);
+  auto it = g_partials.find(key);
+  if (it == g_partials.end()) return nil;
+  NSData* d = it->second.resume_data;
+  g_partials.erase(it);
+  return d;
+}
+
 bool download_to_file(const std::string& url_text,
                       const std::vector<std::pair<std::string, std::string>>& headers,
                       const std::string& destination,
@@ -648,11 +731,14 @@ bool download_to_file(const std::string& url_text,
 
     constexpr int kMaxAttempts = 4;
     const int64_t deadline = now_ms() + 3600LL * 1000LL;
-    NSData* resume_data = nil;
+    const std::string key = partial_key(url);
+    NSData* resume_data = take_partial(key);
+    if (resume_data) logf("RESUME download continues where it was paused");
     std::string last_error;
 
     for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
       if (is_cancelled && is_cancelled()) {
+        save_partial(key, resume_data);
         if (error) *error = "cancelled";
         return false;
       }
@@ -712,7 +798,7 @@ bool download_to_file(const std::string& url_text,
               } else if (status != 200 && !(using_resume && status == 206)) {
                 local_error = "download HTTP " + std::to_string(status);
                 retryable = is_retryable_download_failure(nil, status, false) ||
-                            (using_resume && (status == 400 || status == 416));
+                            (using_resume && status >= 400);  // e.g. its address expired: start over
               } else if (!location) {
                 local_error = "download produced no file";
                 retryable = true;
@@ -749,7 +835,17 @@ bool download_to_file(const std::string& url_text,
       }
       if (cancelled) {
         aborted->store(true, std::memory_order_release);
-        [task cancel];
+        __block NSData* partial = nil;
+        dispatch_semaphore_t saved = dispatch_semaphore_create(0);
+        [task cancelByProducingResumeData:^(NSData* data) {
+          partial = data;
+          dispatch_semaphore_signal(saved);
+        }];
+        if (dispatch_semaphore_wait(saved, dispatch_time(DISPATCH_TIME_NOW, 5 * int64_t(NSEC_PER_SEC))) == 0) {
+          logf("PAUSE  download cancelled after %lld bytes, kept=%d",
+               static_cast<long long>(task.countOfBytesReceived), partial.length > 0 ? 1 : 0);
+          save_partial(key, partial);
+        }
         [session invalidateAndCancel];
         if (error) *error = "cancelled";
         return false;
@@ -776,6 +872,7 @@ bool download_to_file(const std::string& url_text,
       const int64_t wake_at = std::min(deadline, now_ms() + backoff_ms);
       while (now_ms() < wake_at) {
         if (is_cancelled && is_cancelled()) {
+          save_partial(key, resume_data);
           if (error) *error = "cancelled";
           return false;
         }
@@ -1844,6 +1941,7 @@ int main(int argc, char** argv) {
           usleep(30000000);
           if (g_stop.load()) return;
           cleanup_jobs(false);
+          prune_partials(kMaxPartials);
         }
       }).detach();
       while (!g_stop.load()) {
