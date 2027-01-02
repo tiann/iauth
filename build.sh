@@ -6,13 +6,13 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
 SDK_MAJOR="${SDK_VER%%.*}"
-if [ -z "${IOS_MIN_VER:-}" ]; then
-  if [ "$SDK_MAJOR" -ge 27 ] 2>/dev/null; then
-    IOS_MIN_VER="27.0"
-  else
-    IOS_MIN_VER="${SDK_MAJOR}.0"
-  fi
-fi
+# The minimum every binary this package ships must declare, fixed here rather than taken from
+# the SDK in use. A build with a newer SDK used to inherit its version as the minimum, and a
+# binary built that way does not load on an older guest: on iOS 18.6.2, dyld refused
+# idroid-fairplayd with "Symbol not found ... (built for iOS 26.0 which is newer than running
+# OS)". 18.0 is the oldest guest this package is meant to run on; set IOS_MIN_VER to a lower
+# value to target an older one, and check_min_os below refuses to pack anything above it.
+IOS_MIN_VER="${IOS_MIN_VER:-18.0}"
 VERSION="$(sed -n 's/^Version:[[:space:]]*//p' "$DIR/DEBIAN/control" | head -n1)"
 if [ -z "$VERSION" ]; then
   echo "error: failed to read Version from $DIR/DEBIAN/control" >&2
@@ -112,12 +112,52 @@ codesign -f -s - "$APP"
 find "$PAYLOAD" -type d -exec chmod 0755 {} +
 find "$PAYLOAD/Library" -type f -exec chmod 0644 {} +
 chmod 0644 "$PAYLOAD/usr/lib/TweakInject/AuthCompat.plist"
+# Refuse to pack a binary whose declared minimum is newer than the one this package targets:
+# that is how a build with a newer SDK produces files that die on an older guest.
+check_min_os() {
+  for binary in "$@"; do
+    if [ ! -f "$binary" ]; then
+      echo "check-min-os: $binary is missing" >&2
+      exit 1
+    fi
+    # LC_BUILD_VERSION carries minos; a binary from an older toolchain carries
+    # LC_VERSION_MIN_IPHONEOS with a version field instead.
+    actual="$(otool -l "$binary" | awk '
+      /LC_BUILD_VERSION/{build=1; next}
+      /LC_VERSION_MIN_IPHONEOS/{legacy=1; next}
+      build && $1=="minos"{print $2; exit}
+      legacy && $1=="version"{print $2; exit}')"
+    if [ -z "$actual" ]; then
+      echo "check-min-os: $binary declares no minimum OS" >&2
+      exit 1
+    fi
+    if ! awk -v have="$actual" -v want="$IOS_MIN_VER" 'BEGIN {
+          split(have, h, "."); split(want, w, ".")
+          if (h[1] + 0 > w[1] + 0) exit 1
+          if (h[1] + 0 == w[1] + 0 && h[2] + 0 > w[2] + 0) exit 1
+          exit 0
+        }'; then
+      echo "check-min-os: $binary declares iOS $actual, above the $IOS_MIN_VER this package targets" >&2
+      exit 1
+    fi
+  done
+  echo "==> Minimum OS checked: $IOS_MIN_VER"
+}
+
 chmod 0755 \
   "$PAYLOAD/usr/libexec/idroid-anisetted" \
   "$PAYLOAD/usr/libexec/idroid-nacd" \
   "$PAYLOAD/usr/libexec/idroid-fairplayd" \
   "$PAYLOAD/usr/libexec/idroid-auth-selftest" \
   "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
+
+check_min_os \
+  "$PAYLOAD/usr/libexec/idroid-anisetted" \
+  "$PAYLOAD/usr/libexec/idroid-nacd" \
+  "$PAYLOAD/usr/libexec/idroid-fairplayd" \
+  "$PAYLOAD/usr/libexec/idroid-auth-selftest" \
+  "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib" \
+  "$APP/AppleAuthImporter"
 
 plutil -lint \
   "$PAYLOAD/Library/LaunchDaemons/dev.idroid.ext.anisetted.plist" \

@@ -7,7 +7,7 @@
 1. **Out-of-tree & clean-room hygiene**: Keep this repo strictly independent of `tiann/iDroid`. Never commit Apple binaries or bundle them into the `.deb` (`AppleAccount_26A434` is extracted on demand on device and SHA-256 verified).
 2. **Zero PII in logs**: Never log Apple Account emails, passwords, raw cookies, auth tokens, or FairPlay keys/credentials in `anisetted.log`, `nacd.log`, `auth-compat.log`, or `fairplayd.log`.
 3. **Architecture split**:
-   - `idroid-nacd`, `idroid-fairplayd`, `libunicorn_arm64.a`, `libipa_nac_ios.a`, and `libipa_fairplay_ios.a` **must** be compiled as pure `arm64` non-PAC (`-target arm64-apple-ios27.0`); the Unicorn library also carries strict W^X `mprotect` patches.
+   - `idroid-nacd`, `idroid-fairplayd`, `libunicorn_arm64.a`, `libipa_nac_ios.a`, and `libipa_fairplay_ios.a` **must** be compiled as pure `arm64` non-PAC (`-target arm64-apple-ios$IOS_MIN_VER`); the Unicorn library also carries strict W^X `mprotect` patches. `IOS_MIN_VER` is fixed in `build.sh` (18.0 by default, never taken from the SDK in use), and `check_min_os` refuses to pack a binary whose declared minimum is above it.
    - `idroid-anisetted`, `AuthCompat.dylib`, `idroid-auth-selftest`, `AppleAuthImporter.app`, MbedTLS, and `apple-auth` are `arm64e`.
 4. **No hook re-entrancy**: `AuthCompat.dylib` must communicate with `127.0.0.1:6969` (`idroid-anisetted`), `127.0.0.1:19836` (`idroid-nacd`), and `127.0.0.1:6968` (`idroid-fairplayd`) over plain POSIX sockets, never `NSURLSession`.
 5. **Version single source of truth**: Bump versions only in `DEBIAN/control` (`build.sh` reads it and injects `IDROID_PKG_VERSION`).
