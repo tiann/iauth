@@ -2782,6 +2782,16 @@ static bool is_incompatible_buy_response(NSDictionary* pd) {
     ];
   });
 
+  // Apple writes these in the language of the device, and gives them no failure number. The name of the
+  // Mac is not translated, and nothing else Apple answers a purchase with was seen to name one.
+  if (failType == 0) {
+    NSDictionary* dialog = [pd[@"dialog"] isKindOfClass:[NSDictionary class]] ? pd[@"dialog"] : nil;
+    for (id text in @[ pd[@"customerMessage"] ?: @"", dialog[@"message"] ?: @"", dialog[@"explanation"] ?: @"" ]) {
+      if (![text isKindOfClass:[NSString class]]) continue;
+      if ([(NSString*)text containsString:@"Mac"] || [(NSString*)text containsString:@"macOS"]) return true;
+    }
+  }
+
   if (str_contains_any_ci(pd[@"customerMessage"], kNeedles)) return true;
   if (str_contains_any_ci(pd[@"errorMessageKey"], kNeedles)) return true;
   if ([pd[@"dialog"] isKindOfClass:[NSDictionary class]]) {
