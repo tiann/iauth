@@ -54,6 +54,7 @@
 @protocol IDroidInstallCoordinator
 - (BOOL)hasAppAssetPromise;
 - (BOOL)setAppAssetPromise:(id)promise error:(NSError* __autoreleasing*)error;
+- (id)appAssetPromiseWithError:(NSError* __autoreleasing*)error;
 @end
 @protocol IDroidZipPromise
 - (instancetype)initWithName:(NSString*)name
@@ -62,6 +63,7 @@
                  archiveSize:(unsigned long long)archiveSize
              diskSpaceNeeded:(unsigned long long)diskSpaceNeeded;
 - (void)setPercentComplete:(double)fraction;
+- (BOOL)isComplete;
 @end
 
 @implementation IDroidNoRedirectDelegate
@@ -4841,9 +4843,15 @@ static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {
 
 static void (*orig_asd_set_phase)(id, SEL, long long) = nullptr;
 static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {
-  constexpr long long kDownloading = 2, kInstalling = 4;
+  constexpr long long kDownloading = 2, kInstalling = 4, kPaused = 7;
   if (phase == kInstalling && objc_getAssociatedObject(self, &kProgressMarkedKey)) {
     objc_setAssociatedObject(self, &kProgressMarkedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    // On a pause appstored sets this first and stops the task later. What the task still reports in
+    // between must not turn the app back into one that downloads. Resuming sets the phase itself.
+    if ([self respondsToSelector:@selector(phase)] &&
+        ((long long (*)(id, SEL))objc_msgSend)(self, sel_registerName("phase")) == kPaused) {
+      return;
+    }
     phase = kDownloading;
   }
   if (orig_asd_set_phase) orig_asd_set_phase(self, _cmd, phase);
@@ -4893,8 +4901,17 @@ static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
     logf("home screen progress unavailable");
     return nil;
   }
-  // One from an earlier attempt may hold data already: leave it alone.
-  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) return nil;
+  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) {
+    // After a pause there is one: appstored runs its own, cancelled transfer once more, and that sets
+    // a promise which never gets any data. Nothing else would move the icon until the daemon is done,
+    // so the stand-in takes its place, as on the first attempt. Only a complete one has to stay.
+    id current = [coordinator respondsToSelector:@selector(appAssetPromiseWithError:)]
+        ? [(id<IDroidInstallCoordinator>)coordinator appAssetPromiseWithError:nil] : nil;
+    const bool replace = [current respondsToSelector:@selector(isComplete)] &&
+        ![(id<IDroidZipPromise>)current isComplete];
+    logf("home screen progress %s", replace ? "goes on after a pause" : "left to appstored");
+    if (!replace) return nil;
+  }
   id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:@"iAuth download"
                                                                           client:kClientAppStore
                                                              streamingZipOptions:@{}
